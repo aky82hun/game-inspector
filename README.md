@@ -111,7 +111,9 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
   Hogy az FSR 4 ténylegesen fut-e, azt az FSR 4 jelző vízjele mutatja meg.
 - A játékba fordított FSR 2/3-at a program a Unity-játékok metaadataiban és a nagy exe-kben
   keresi, ezért a telepített játékok átnézése néhány másodpercig tart. Más beépített
-  felskálázó (például az Unreal TSR-je, a TAAU vagy az FSR 1) nem látszik.
+  felskálázó (például az Unreal TSR-je, a TAAU vagy az FSR 1) nem látszik. Egy játékban a
+  beépített FSR mellett FSR DLL is lehet (például a No Rest for the Wicked mindkettőt tartalmazza);
+  ilyenkor a DLL-es utat a Proton FSR 4-re cserélheti.
 - A program a játékok fájljait csak olvassa. A kapcsolók a Steam indítási opcióiba vagy a Heroic
   játékonkénti környezeti változói közé írnak, csak akkor, amikor a launcher nem fut. Előtte
   mentést készít ide: `~/.local/state/game-inspector/backups`. Kikapcsoláskor az eredeti

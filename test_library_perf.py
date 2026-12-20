@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import analysis
 import game_inspector as gi
 import library
 import perf
@@ -98,6 +99,28 @@ class EmbeddedTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
+    def test_embedded_next_to_dll(self):
+        """A beépített FSR mellett lévő FSR DLL-t a Proton cserélheti (pl. No Rest for the Wicked)."""
+        def note(modules, folder=()):
+            report = gi.Report(gi.Game(1, "x", "x.exe", "Proton/Wine"), verdict=[
+                ("warn", "Az FSR 4 upgrade be van állítva, de FSR DLL nincs betöltve."),
+                ("info", "Nincs ismert felskálázó DLL betöltve.")])
+            analysis._note_embedded(report, ["FSR 3 (Unity-port)"], modules, folder)
+            return [text for _level, text in report.verdict]
+
+        alone = note([])
+        self.assertIn("nem tudja FSR 4-re cserélni", alone[0])
+        self.assertEqual(len(alone), 1)
+        dll = gi.Module("amd_fidelityfx_dx12.dll", "", "2.1.0", gi.UPSCALER)
+        for loaded, folder in (([dll], ()), ([], [dll])):
+            both = note(loaded, folder)
+            self.assertNotIn("nem tudja", both[0])
+            self.assertIn("a Proton FSR 4-re cseréli", both[0])
+            self.assertEqual(both[1], "Az FSR 4 upgrade be van állítva, de FSR DLL nincs betöltve.")
+            self.assertEqual(len(both), 2)
+        opti = note([gi.Module("dxgi.dll", "", "0.9", gi.OVERLAY, "OptiScaler"), dll])
+        self.assertIn("OptiScaler ezt nem cseréli", opti[0])
+
     def test_optiscaler_and_origins(self):
         self.assertEqual(gi.module_origin("/p/drive_c/windows/system32/umu/x.dll", "/p", "", ""),
                          "Proton-letöltés")

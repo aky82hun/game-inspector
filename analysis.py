@@ -548,17 +548,25 @@ def _system_rows(gpus):
     return rows
 
 
-def _note_embedded(report, embedded, modules):
-    """A játékba fordított FSR a lista elejére; az ennek ellentmondó sorok kikerülnek."""
+def _note_embedded(report, embedded, modules, folder_dlls=()):
+    """A játékba fordított FSR a lista elejére; az ennek ellentmondó sorok kikerülnek.
+    folder_dlls: a játék mappájában talált felskálázó DLL-ek (betöltve vagy sem)."""
+    # Egy játékban lehet beépített FSR és a hivatalos DLL is (pl. Unity-port mellett
+    # amd_fidelityfx_dx12.dll); a DLL-es utat a Proton FSR 4-re cserélheti.
+    has_dll = any(is_dll("FSR", m.name) for m in [*modules, *folder_dlls])
     if any(m.label == "OptiScaler" for m in modules):
         note = ("Az OptiScaler ezt nem cseréli; a játék menüjében a DLSS vagy XeSS opciót "
                 "választva viszont azt az OptiScaler FSR-re cseréli.")
+    elif has_dll:
+        note = ("Mellette FSR DLL is van: ha a játék azt használja, a Proton FSR 4-re cseréli. "
+                "Hogy melyik fut, azt az FSR 4 jelző (PROTON_FSR4_INDICATOR=1) vízjele mutatja meg.")
     else:
         note = "Ez nem külön DLL, ezért a Proton nem tudja FSR 4-re cserélni."
     report.verdict.insert(0, ("info", f"A játékba fordított felskálázó: {', '.join(embedded)}. " + note))
-    report.verdict[:] = [v for v in report.verdict
-                         if not v[1].startswith(("Az FSR 4 upgrade be van állítva, de FSR DLL",
-                                                 "Nincs ismert felskálázó DLL"))]
+    # Ha van FSR DLL, a „be van állítva, de nincs betöltve” figyelmeztetés továbbra is igaz.
+    obsolete = (("Nincs ismert felskálázó DLL",) if has_dll
+                else ("Az FSR 4 upgrade be van állítva, de FSR DLL", "Nincs ismert felskálázó DLL"))
+    report.verdict[:] = [v for v in report.verdict if not v[1].startswith(obsolete)]
 
 
 def analyze(game: Game) -> Report:
@@ -594,7 +602,7 @@ def analyze(game: Game) -> Report:
 
     embedded = embedded_upscalers(root)
     if embedded:
-        _note_embedded(report, embedded, modules)
+        _note_embedded(report, embedded, modules, found)
     if anticheat:
         report.verdict.append(("warn", f"Anti-cheat a játék mappájában: {', '.join(anticheat)}."))
     report.target = indicator.find_target(env, exe_path) if proton else None
