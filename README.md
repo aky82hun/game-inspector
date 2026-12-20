@@ -125,9 +125,10 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
 ```sh
 python3 -m unittest
 ruff check
+mypy .
 ```
 
-A GitHub Actions minden feltöltésnél lefuttatja mindkettőt (Ubuntu, Python 3.10 és 3.13).
+A GitHub Actions minden feltöltésnél lefuttatja mindhármat (Ubuntu, Python 3.10 és 3.13).
 
 A README képernyőképei a `tools/screenshot.py` szkripttel készülnek (képernyő nélkül is:
 `QT_QPA_PLATFORM=offscreen`).

@@ -45,3 +45,9 @@ ignore = [
     # Mágikus számok: a review szerint nem szükséges.
     "PLR2004",
 ]
+
+[tool.mypy]
+python_version = "3.10"
+# A PySide6 csak a GUI-hoz kell; ha nincs telepítve, a Qt-típusok ismeretlenek maradnak.
+ignore_missing_imports = true
+exclude = ['^test_.*\.py$']
