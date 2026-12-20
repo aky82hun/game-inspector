@@ -92,8 +92,8 @@ def heroic_games():
         exe = (game.get("install") or {}).get("executable") or ""
         if os.path.isfile(exe):
             app = game.get("app_name", "")
-            games.append(Installed(game.get("title") or app, "Heroic", "", exe, *proton(app)[:1],
-                                   app, proton(app)[1]))
+            shown, proton_dir = proton(app)
+            games.append(Installed(game.get("title") or app, "Heroic", "", exe, shown, app, proton_dir))
     titles = {g.get("app_name"): g.get("title")
               for g in _json(HEROIC / "store_cache/gog_library.json").get("games", [])}
     stores = [(g.get("appName"), g) for g in
@@ -105,7 +105,8 @@ def heroic_games():
         folder = game.get("install_path") or ""
         if app and os.path.isdir(folder):
             name = game.get("title") or titles.get(app) or os.path.basename(folder.rstrip("/"))
-            games.append(Installed(name, "Heroic", folder, "", proton(app)[0], app, proton(app)[1]))
+            shown, proton_dir = proton(app)
+            games.append(Installed(name, "Heroic", folder, "", shown, app, proton_dir))
     return games
 
 

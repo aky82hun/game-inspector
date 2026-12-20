@@ -1,11 +1,14 @@
 """Tesztek ideiglenes mappában; a valódi Heroic/Steam fájlokat nem írják."""
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import indicator as ind
+import restart
 
 VDF = ('"UserLocalConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n'
        '\t\t\t\t"apps"\n\t\t\t\t{\n'
@@ -117,6 +120,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(ind._steam_get("10"),
                          f'{ind.OPTISCALER}=1 {ind.VAR}=1 A="b,c" run %command%')
 
+    def test_request_during_apply_keeps_both(self):
+        """H4: egy kérés az apply_pending futása közben sem veszhet el, és az apply_pending
+        eredménye (original/written) sem."""
+        ind.request({"launcher": "heroic", "id": "g"}, "Játék", True)    # függő kérés
+        inside = threading.Event()
+
+        def slow_check(_launcher):
+            inside.set()
+            time.sleep(0.3)                    # ennyi ideig tart az ellenőrzés a beírás előtt
+            return False
+
+        def second_request():
+            inside.wait(5)
+            ind.request({"launcher": "steam", "id": "20"}, "Másik", True)
+
+        with mock.patch.object(ind, "launcher_running", slow_check):
+            other = threading.Thread(target=second_request)
+            other.start()
+            self.assertEqual(ind.apply_pending(), {})
+            other.join(5)
+        state = ind.load_state()
+        self.assertIn("written", state["heroic:g"])
+        self.assertTrue(state["steam:20"]["wanted"])
+
     def test_old_state_file(self):
         ind.STATE_DIR.mkdir(parents=True)
         ind._state_path().write_text(json.dumps(
@@ -128,6 +155,44 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ind.IndicatorError):
             ind.request({"launcher": "steam", "id": "30"}, "x", True)
         self.assertEqual((self.vdf.read_text(), ind.load_state()), (VDF, {}))
+
+
+class LauncherDetectionTests(unittest.TestCase):
+    CASES = (  # (comm, argumentumok, launcher, fő folyamat-e)
+        ("electron43", [b"electron43", b"/usr/lib/heroic-games-launcher/app.asar"], "heroic", True),
+        ("electron43", [b"/usr/lib/electron43/electron", b"--type=renderer",
+                        b"--user-data-dir=/home/x/.config/heroic"], "heroic", False),
+        ("electron43", [b"/usr/lib/electron43/electron", b"--type=gpu-process",
+                        b"--user-data-dir=/home/x/.config/heroic/"], "heroic", False),
+        ("heroic", [b"/tmp/.mount_HeroicA1b2/heroic"], "heroic", True),               # AppImage
+        ("heroic", [b"/tmp/.mount_HeroicA1b2/heroic", b"--type=renderer"], "heroic", False),
+        ("electron", [b"/tmp/.mount_HeroicA1b2/heroic",
+                      b"/tmp/.mount_HeroicA1b2/resources/app.asar"], "heroic", True),
+        ("heroic", [b"/app/bin/heroic/heroic", b"--no-sandbox"], "heroic", True),     # Flatpak
+        ("steam", [b"/home/x/.local/share/Steam/ubuntu12_32/steam"], "steam", True),
+        ("steam.sh", [b"/bin/bash", b"steam.sh"], "steam", True),
+        ("steamwebhelper", [b"./steamwebhelper", b"-nocrashdialog"], "steam", False),
+        ("vim", [b"vim", b"heroic/app.asar.txt"], None, False),
+        ("python3", [b"python3", b"x.py", b"--user-data-dir=/tmp/heroic-test"], None, False),
+    )
+
+    def test_table(self):
+        for comm, args, launcher, main in self.CASES:
+            with self.subTest(comm=comm, args=args):
+                self.assertEqual(ind.launcher_of(comm, args), (launcher, main))
+
+    def test_callers_agree(self):
+        processes = [(100 + i, comm, args) for i, (comm, args, _l, _m) in enumerate(self.CASES)]
+        for running in (processes, processes[6:7], processes[9:], []):
+            with mock.patch.object(ind, "_processes", lambda running=running: iter(running)):
+                for launcher in ("heroic", "steam"):
+                    expected = sorted(pid for pid, comm, args in running
+                                      if ind.launcher_of(comm, args)[0] == launcher)
+                    self.assertEqual(sorted(restart.launcher_pids(launcher)), expected)
+                    self.assertEqual(ind.launcher_running(launcher), bool(expected))
+                    mains = [pid for pid, comm, args in running
+                             if ind.launcher_of(comm, args) == (launcher, True)]
+                    self.assertEqual(sorted(restart.launcher_pids(launcher, main_only=True)), mains)
 
 
 if __name__ == "__main__":

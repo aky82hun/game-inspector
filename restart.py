@@ -53,21 +53,21 @@ def _wait(check, timeout):
 
 
 def launcher_pids(launcher, main_only=False):
-    pids = []
-    for pid, comm, args in _processes():
-        if launcher == "steam" and comm in ("steam", "steam.sh", "steamwebhelper"):
-            if not main_only or comm != "steamwebhelper":
-                pids.append(pid)
-        elif launcher == "heroic" and any(b"heroic-games-launcher" in a and a.endswith(b"app.asar")
-                                          for a in args[:3]):
-            if not main_only or not any(a.startswith(b"--type=") for a in args):
-                pids.append(pid)
-    return [pid for pid in pids if pid != os.getpid()]
+    # Ugyanaz a felismerés, mint a beírás előtti ellenőrzésnél (indicator.launcher_running).
+    return indicator.launcher_pids(launcher, main_only)
+
+
+def _prefix_root(path):
+    """A prefix gyökere: a Proton STEAM_COMPAT_DATA_PATH=X mellett WINEPREFIX=X/pfx-et állít be,
+    ezért a /pfx végződést levágjuk, hogy a kettő ugyanannak számítson."""
+    path = os.path.realpath(path)
+    return os.path.dirname(path) if os.path.basename(path) == "pfx" else path
 
 
 def prefix_pids(prefix):
-    """A prefixben futó folyamatok (játék, wineserver, Proton-indító)."""
-    prefix, out = os.path.realpath(prefix), []
+    """A prefixben futó folyamatok (játék, wineserver, Proton-indító).
+    Csak a prefix maga vagy alkönyvtára egyezik; a szülőkönyvtár nem."""
+    prefix, out = _prefix_root(prefix), []
     for pid, _comm, _args in _processes():
         try:
             data = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
@@ -76,8 +76,8 @@ def prefix_pids(prefix):
         for item in data:
             key, _, value = item.partition(b"=")
             if key in (b"STEAM_COMPAT_DATA_PATH", b"WINEPREFIX") and value:
-                path = os.path.realpath(value.decode("utf-8", "replace"))
-                if path == prefix or path.startswith(prefix + "/") or prefix.startswith(path + "/"):
+                path = _prefix_root(value.decode("utf-8", "replace"))
+                if path == prefix or path.startswith(prefix + "/"):
                     out.append(pid)
                     break
     return [pid for pid in out if pid != os.getpid() and alive(pid)]
@@ -160,7 +160,7 @@ def start(launcher, game_id=None):
 def run(target, game, progress):
     """game: {"pid", "exe", "prefix", "name"} ha a játék fut, különben None."""
     launcher = target["launcher"]
-    wanted = {e["var"]: e["wanted"] for k, e in indicator.load_state().items()
+    wanted = {e["var"]: e["wanted"] for e in indicator.load_state().values()
               if (e["launcher"], e["id"]) == (launcher, target["id"])}
     if game:
         progress(f"{game['name']} leállítása…")

@@ -21,9 +21,10 @@ class StopGameTest(unittest.TestCase):
                                        "print(1,flush=True);time.sleep(60)"],
                                       env=env, stdout=subprocess.PIPE)
             server.stdout.readline()
-            self.addCleanup(lambda: [p.kill() for p in (game, server)])
+            self.addCleanup(server.stdout.close)
+            self.addCleanup(lambda: [(p.kill(), p.wait()) for p in (game, server)])
             other = subprocess.Popen(["sleep", "60"])          # más prefix: érintetlen marad
-            self.addCleanup(other.kill)
+            self.addCleanup(lambda: (other.kill(), other.wait()))
             self.assertEqual(sorted(restart.prefix_pids(prefix)), sorted([game.pid, server.pid]))
             started = time.monotonic()
             restart.stop_game({"pid": game.pid, "exe": "sleep", "prefix": prefix}, grace=2, settle=1)
@@ -33,10 +34,39 @@ class StopGameTest(unittest.TestCase):
 
     def test_reused_pid_is_not_killed(self):
         other = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(other.kill)
+        self.addCleanup(lambda: (other.kill(), other.wait()))
         with self.assertRaises(restart.RestartError):
             restart.stop_game({"pid": other.pid, "exe": "AceCombat8.exe", "prefix": ""})
         self.assertTrue(restart.alive(other.pid))
+
+
+class PrefixMatchTest(unittest.TestCase):
+    def spawn(self, **env):
+        process = subprocess.Popen(["sleep", "60"], env=dict(os.environ, **env))
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        return process
+
+    def test_parent_prefix_survives(self):
+        with tempfile.TemporaryDirectory() as games:
+            prefix = os.path.join(games, "Heroic", "Prefixes", "X")
+            os.makedirs(prefix)
+            game = self.spawn(STEAM_COMPAT_DATA_PATH=prefix)
+            unrelated = self.spawn(WINEPREFIX=games)            # a játék prefixének szülője
+            sibling = self.spawn(WINEPREFIX=prefix + "-masik")  # azonos eleje, más mappa
+            self.assertEqual(restart.prefix_pids(prefix), [game.pid])
+            restart.stop_game({"pid": game.pid, "exe": "sleep", "prefix": prefix}, grace=2, settle=1)
+            self.assertFalse(restart.alive(game.pid))
+            self.assertTrue(restart.alive(unrelated.pid))
+            self.assertTrue(restart.alive(sibling.pid))
+
+    def test_pfx_subfolder_matches_both_ways(self):
+        with tempfile.TemporaryDirectory() as prefix:
+            os.makedirs(os.path.join(prefix, "pfx"))
+            wine = self.spawn(WINEPREFIX=os.path.join(prefix, "pfx"))
+            proton = self.spawn(STEAM_COMPAT_DATA_PATH=prefix)
+            both = sorted([wine.pid, proton.pid])
+            self.assertEqual(sorted(restart.prefix_pids(prefix)), both)
+            self.assertEqual(sorted(restart.prefix_pids(os.path.join(prefix, "pfx"))), both)
 
 
 class FlowTest(unittest.TestCase):

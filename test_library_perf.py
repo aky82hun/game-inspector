@@ -128,6 +128,14 @@ class StubTests(unittest.TestCase):
 
 
 class PerfTests(unittest.TestCase):
+    def test_card_devices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("card1", "card10", "card2", "card1-DP-1", "card10-HDMI-A-1",
+                         "renderD128", "version"):
+                Path(tmp, name).mkdir()
+            self.assertEqual([p.parent.name for p in perf.card_devices(Path(tmp))],
+                             ["card1", "card2", "card10"])
+
     def test_sample(self):
         sampler = perf.Sampler(os.getpid(), lambda _pid: 2**30)
         sampler.sample()

@@ -434,7 +434,7 @@ def live_stats(pid):
     vram = process_vram(pid)
     if vram:
         rows.append(("VRAM (a játéké)", fmt_bytes(vram)))
-    for dev in sorted(Path("/sys/class/drm").glob("card[0-9]/device")):
+    for dev in perf.card_devices():
         busy, total = read_text(dev / "gpu_busy_percent"), read_text(dev / "mem_info_vram_total")
         if busy and total:
             used = int(read_text(dev / "mem_info_vram_used") or 0)
@@ -1354,8 +1354,8 @@ def run_gui(screenshot=None):
             info = ({"pid": game[0].pid, "exe": game[0].exe, "prefix": game[1], "name": game[0].name}
                     if game else None)
             self.restarting = True
-            for bar in (self.running_bar, self.installed_bar):
-                bar.setEnabled(False)
+            for widget in (self.running_bar, self.installed_bar, self.flagged):
+                widget.setEnabled(False)
 
             def work():
                 try:
@@ -1368,8 +1368,8 @@ def run_gui(screenshot=None):
 
         def on_restart_done(self, error):
             self.restarting = False
-            for bar in (self.running_bar, self.installed_bar):
-                bar.setEnabled(True)
+            for widget in (self.running_bar, self.installed_bar, self.flagged):
+                widget.setEnabled(True)
             self.update_indicator()
             if error:
                 self.statusBar().showMessage(f"Az újraindítás nem sikerült: {error}")
@@ -1415,7 +1415,7 @@ def run_gui(screenshot=None):
                 self.flagged_rows = rows
                 self.flagged.blockSignals(True)
                 self.flagged.clear()
-                for key, entry, note in rows:
+                for _key, entry, note in rows:
                     suffix = "" if note.startswith("beállítva") else "  (függőben)"
                     label = indicator.LABELS.get(entry["var"], entry["var"])
                     item = QListWidgetItem(f"{entry['name']}: {label}{suffix}")

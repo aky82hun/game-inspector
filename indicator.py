@@ -6,11 +6,13 @@ módosításkor felülírja a fájlt. Ezért a kérés előbb egy saját állapo
 a launcher konfigjába pedig csak akkor, amikor a launcher nem fut.
 """
 
+import functools
 import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -63,7 +65,12 @@ def _write(path, text, backup=True):
 # --------------------------------------------------------------------------
 # Launcherek
 # --------------------------------------------------------------------------
-def launcher_running(launcher):
+HEROIC_ASAR = re.compile(rb"heroic[^/]*/(resources/)?app\.asar\Z", re.IGNORECASE)
+HEROIC_DATA = re.compile(rb"--user-data-dir=.*/heroic/?\Z", re.IGNORECASE)
+
+
+def _processes():
+    """(pid, comm, argumentumok) a saját folyamatainkra."""
     uid = os.getuid()
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
@@ -71,16 +78,38 @@ def launcher_running(launcher):
         try:
             if entry.stat().st_uid != uid:
                 continue
-            args = Path(entry.path, "cmdline").read_bytes().split(b"\0")
             comm = Path(entry.path, "comm").read_text().strip()
+            args = Path(entry.path, "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if launcher == "steam" and comm in ("steam", "steam.sh"):
-            return True
-        if launcher == "heroic" and (comm == "heroic" or any(
-                re.search(rb"heroic[^/]*/(resources/)?app\.asar$", a) for a in args[:3])):
-            return True
-    return False
+        yield int(entry.name), comm, args
+
+
+def launcher_of(comm, args):
+    """(launcher vagy None, fő folyamat-e) egy folyamatra.
+    Heroic: natív csomag, AppImage és Flatpak; az Electron-alfolyamatok (--type=) nem fő folyamatok."""
+    if comm in ("steam", "steam.sh"):
+        return "steam", True
+    if comm == "steamwebhelper":
+        return "steam", False
+    if (comm == "heroic" or any(HEROIC_ASAR.search(a) for a in args[:3])
+            or any(HEROIC_DATA.match(a) for a in args)):
+        return "heroic", not any(a.startswith(b"--type=") for a in args)
+    return None, False
+
+
+def launcher_pids(launcher, main_only=False):
+    """A launcher folyamatai (main_only: csak a fő folyamat, amit le kell állítani)."""
+    me, pids = os.getpid(), []
+    for pid, comm, args in _processes():
+        found, main = launcher_of(comm, args)
+        if found == launcher and pid != me and (main or not main_only):
+            pids.append(pid)
+    return pids
+
+
+def launcher_running(launcher):
+    return bool(launcher_pids(launcher))
 
 
 def _same_file(a, b):
@@ -273,6 +302,20 @@ def load_state():
     return state
 
 
+# Az állapotfájl olvasás-módosítás-írása ne fusson egyszerre a GUI szálon (request) és az
+# újraindítás háttérszálán (apply_pending). RLock, mert az apply_pending a _save_state-et is hívja.
+_LOCK = threading.RLock()
+
+
+def _locked(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with _LOCK:
+            return function(*args, **kwargs)
+    return wrapper
+
+
+@_locked
 def _save_state(state):
     _write(_state_path(), json.dumps(state, ensure_ascii=False, indent=2), backup=False)
 
@@ -293,6 +336,7 @@ def wanted(target, var=VAR):
     return entry["wanted"] if entry else is_enabled(target, var)
 
 
+@_locked
 def request(target, name, enabled, var=VAR):
     get, _, change, _ = BACKENDS[target["launcher"]]
     change(get(target["id"]), enabled, var)                # a hiba most derüljön ki
@@ -302,6 +346,7 @@ def request(target, name, enabled, var=VAR):
     _save_state(state)
 
 
+@_locked
 def apply_pending():
     """Beírja a függő kéréseket, ahol a launcher nem fut. -> {kulcs: hibaüzenet}"""
     state, errors, running = load_state(), {}, {}

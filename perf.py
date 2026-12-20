@@ -31,9 +31,15 @@ def number(path):
         return None
 
 
+def card_devices(drm=DRM):
+    """A kártyák eszközmappái (card0, card1, … card10), a csatlakozók (card1-DP-1) nélkül."""
+    cards = [p for p in drm.glob("card*") if re.fullmatch(r"card\d+", p.name)]
+    return [p / "device" for p in sorted(cards, key=lambda p: int(p.name[4:]))]
+
+
 def gpu_device():
     """A legtöbb VRAM-mal rendelkező AMD kártya (az integráltat így kihagyja)."""
-    cards = [(number(p / "mem_info_vram_total") or 0, p) for p in DRM.glob("card[0-9]*/device")
+    cards = [(number(p / "mem_info_vram_total") or 0, p) for p in card_devices()
              if (p / "gpu_busy_percent").exists()]
     return max(cards)[1] if cards else None
 
