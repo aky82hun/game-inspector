@@ -28,7 +28,7 @@ game-inspector = "game_inspector:main"
 Homepage = "https://github.com/aky82hun/game-inspector"
 
 [tool.setuptools]
-py-modules = ["game_inspector", "indicator", "library", "perf", "restart"]
+py-modules = ["catalog", "game_inspector", "indicator", "library", "paths", "perf", "proc", "restart"]
 
 [tool.ruff]
 line-length = 110

@@ -11,28 +11,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 import indicator
+from proc import iter_processes
 
 NAMES = {"heroic": "Heroic", "steam": "Steam"}
 
 
 class RestartError(Exception):
     pass
-
-
-def _processes():
-    """(pid, comm, argumentumok) a saját folyamatainkra."""
-    uid = os.getuid()
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            comm = Path(entry.path, "comm").read_text().strip()
-            args = Path(entry.path, "cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        yield int(entry.name), comm, args
 
 
 def alive(pid):
@@ -69,7 +54,7 @@ def prefix_pids(prefix):
     """A prefixben futó folyamatok (játék, wineserver, Proton-indító).
     Csak a prefix maga vagy alkönyvtára egyezik; a szülőkönyvtár nem."""
     prefix, out = _prefix_root(prefix), []
-    for pid, _comm, _args in _processes():
+    for pid, _comm, _args in iter_processes():
         try:
             data = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except OSError:

@@ -17,13 +17,12 @@ import threading
 import time
 from pathlib import Path
 
+from paths import HEROIC, STATE_DIR, STEAM
+from proc import iter_processes as _processes      # a tesztek ezt cserélik ál-folyamatlistára
+
 VAR = "PROTON_FSR4_INDICATOR"
 OPTISCALER = "PROTON_USE_OPTISCALER"
 LABELS = {VAR: "FSR 4 jelző", OPTISCALER: "OptiScaler"}
-HOME = Path.home()
-HEROIC = HOME / ".config/heroic"
-STEAM = HOME / ".local/share/Steam"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "game-inspector"
 
 
 class IndicatorError(Exception):
@@ -114,22 +113,6 @@ def _write(path, text, backup=True):
 # --------------------------------------------------------------------------
 HEROIC_ASAR = re.compile(rb"heroic[^/]*/(resources/)?app\.asar\Z", re.IGNORECASE)
 HEROIC_DATA = re.compile(rb"--user-data-dir=.*/heroic/?\Z", re.IGNORECASE)
-
-
-def _processes():
-    """(pid, comm, argumentumok) a saját folyamatainkra."""
-    uid = os.getuid()
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            comm = Path(entry.path, "comm").read_text().strip()
-            args = Path(entry.path, "cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        yield int(entry.name), comm, args
 
 
 def launcher_of(comm, args):

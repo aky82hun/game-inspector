@@ -6,9 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-HOME = Path.home()
-HEROIC = HOME / ".config/heroic"
-STEAM = HOME / ".local/share/Steam"
+from paths import HEROIC, STEAM, SYSTEM_TOOL_DIRS
+
 NOT_GAMES = re.compile(r"^(Steam Linux Runtime|Steamworks Common|Proton[ -])", re.I)
 
 
@@ -41,8 +40,7 @@ def _json(path):
 def steam_tool_dirs():
     """Steam-kompatibilitási eszköz belső neve -> mappája (a Valve saját Protonjai nélkül)."""
     tools = {}
-    for base in (STEAM / "compatibilitytools.d", Path("/usr/share/steam/compatibilitytools.d"),
-                 Path("/usr/local/share/steam/compatibilitytools.d")):
+    for base in (STEAM / "compatibilitytools.d", *SYSTEM_TOOL_DIRS):
         for vdf in sorted(base.glob("*/compatibilitytool.vdf")):
             match = re.search(r'"compat_tools"\s*\{\s*"([^"]+)"', _text(vdf))
             for name in (vdf.parent.name, match and match.group(1)):

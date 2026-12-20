@@ -31,75 +31,12 @@ import indicator
 import library
 import perf
 import restart
-
-# --------------------------------------------------------------------------
-# Ismert modulok: (regex a kisbetűs fájlnévre, kategória, megnevezés)
-# --------------------------------------------------------------------------
-UPSCALER, FRAMEGEN = "Felskálázó", "Frame generation"
-GRAPHICS, OVERLAY, SYSTEM = "Grafikai API", "Overlay / mod", "Rendszer"
-KNOWN = [
-    (r"amdxcffx64\.dll", UPSCALER, "AMD FSR 4 driver DLL"),
-    (r"amd_fidelityfx_upscaler_.*\.dll", UPSCALER, "AMD FSR felskálázó"),
-    (r"amd_fidelityfx_framegeneration_.*\.dll", FRAMEGEN, "AMD FSR frame generation"),
-    (r"amd_fidelityfx_loader_.*\.dll", UPSCALER, "AMD FidelityFX betöltő"),
-    (r"amd_fidelityfx_(dx12|vk)\.dll", UPSCALER, "AMD FSR 3.1 (felskálázó + FG)"),
-    (r"ffx_frameinterpolation.*\.dll", FRAMEGEN, "AMD FSR 3 frame interpolation"),
-    (r"ffx_fsr.*\.dll", UPSCALER, "AMD FSR 2/3"),
-    (r"nvngx_dlssg\.dll", FRAMEGEN, "NVIDIA DLSS Frame Generation"),
-    (r"nvngx_dlssd\.dll", UPSCALER, "NVIDIA DLSS Ray Reconstruction"),
-    (r"nvngx_dlss\.dll", UPSCALER, "NVIDIA DLSS Super Resolution"),
-    (r"_?nvngx\.dll", UPSCALER, "NVIDIA NGX betöltő"),
-    (r"sl\.dlss_g\.dll", FRAMEGEN, "Streamline DLSS-G"),
-    (r"sl\..*\.dll", UPSCALER, "NVIDIA Streamline"),
-    (r"libxess_fg\.dll", FRAMEGEN, "Intel XeSS Frame Generation"),
-    (r"libxess.*\.dll", UPSCALER, "Intel XeSS"),
-    (r"libxell\.dll", "Késleltetés", "Intel XeLL"),
-    (r"d3d12(core)?\.dll", GRAPHICS, "Direct3D 12"),
-    (r"d3d11\.dll", GRAPHICS, "Direct3D 11"),
-    (r"d3d10(core|_1)?\.dll", GRAPHICS, "Direct3D 10"),
-    (r"d3d9\.dll", GRAPHICS, "Direct3D 9"),
-    (r"d3d8\.dll", GRAPHICS, "Direct3D 8"),
-    (r"dxgi\.dll", GRAPHICS, "DXGI"),
-    (r"amdxc64\.dll", GRAPHICS, "AMD D3D bővítmények (Proton)"),
-    (r"nvapi64\.dll", GRAPHICS, "NVAPI"),
-    (r"(opengl32|vulkan-1|winevulkan)\.dll", GRAPHICS, "OpenGL / Vulkan"),
-    (r"libvulkan_.*\.so.*", GRAPHICS, "Vulkan driver"),
-    (r"libgallium.*\.so.*", GRAPHICS, "Mesa Gallium"),
-    (r"libmangohud.*\.so.*", OVERLAY, "MangoHud"),
-    (r"libvkbasalt.*\.so.*", OVERLAY, "vkBasalt"),
-    (r"liblsfg-vk.*\.so.*", OVERLAY, "Lossless Scaling FG (lsfg-vk)"),
-    (r"gameoverlayrenderer.*", OVERLAY, "Steam overlay"),
-    (r"libvklayer_.*gamescope.*\.so.*", OVERLAY, "gamescope WSI"),
-    (r"optiscaler.*\.dll", OVERLAY, "OptiScaler"),
-    (r"(easyanticheat|eac).*", "Anti-cheat", "Easy Anti-Cheat"),
-    (r"beclient.*\.dll", "Anti-cheat", "BattlEye"),
-    (r"steam_api(64)?\.dll|libsteam_api\.so", "Platform", "Steamworks"),
-    (r"eossdk.*", "Platform", "Epic Online Services"),
-    (r"galaxy(64)?\.dll", "Platform", "GOG Galaxy"),
-    (r"gfsdk_aftermath.*\.dll", "Diagnosztika", "NVIDIA Aftermath"),
-    (r"physx.*\.dll", "Fizika", "PhysX"),
-    (r"(ak[A-Za-z]+|wwise.*)\.dll", "Hang", "Wwise"),
-    (r"fmod.*", "Hang", "FMOD"),
-    (r"bink2w64\.dll", "Videó", "Bink Video"),
-    (r"unityplayer\.(dll|so)", "Motor", "Unity"),
-]
-KNOWN = [(re.compile(p + r"\Z", re.I), category, label) for p, category, label in KNOWN]
-
-ENV_PREFIXES = (
-    "PROTON", "WINE", "DXVK", "VKD3D", "MESA", "RADV", "AMD_", "ACO_", "VK_",
-    "MANGOHUD", "ENABLE_", "DISABLE_", "GAMESCOPE", "STEAM_COMPAT", "SteamAppId",
-    "SteamGameId", "UMU", "GAMEID", "STORE", "HEROIC", "LUTRIS", "LSFG",
-    "OPTISCALER", "SDL_", "__GL", "LD_PRELOAD", "DRI_PRIME", "FSR_",
+from catalog import (
+    ANTICHEAT, EMBEDDED_MARKERS, ENV_PREFIXES, FRAMEGEN, GRAPHICS_DLL, IGNORED_EXE, KNOWN, MODULE_RE,
+    OVERLAY, SECRET, SKIP_EXE, SYSTEM, UPSCALER, UPSCALER_DLLS, WIN_EXE, is_dll,
 )
-SECRET = re.compile(r"(auth|token|passw|secret|ticket|credential|api_?key|login)", re.I)
-MODULE_RE = re.compile(r"\.(dll|exe|drv|sys|asi|ocx|cpl|ax|acm)$|\.so(\.[\w.]+)?$", re.I)
-WIN_EXE = re.compile(r"^[A-Za-z]:[\\/].*\.exe$", re.I)
-IGNORED_EXE = re.compile(
-    r"(crash|redist|setup|unins|webhelper|launcherhelper|prereq)"
-    r"|^(umu|steam|explorer|services|winedevice|plugplay|svchost|rpcss|tabtip|"
-    r"conhost|start|wineboot|rundll32|xalia|iexplore|cmd|steamservice|"
-    r"epicgameslauncher|eosoverlayrenderer.*)\.exe$", re.I)
-
+from paths import OPTISCALER_MANIFEST
+from proc import cmdline, environ, iter_processes, local_path, mapped_files, read_bytes, read_text
 
 @dataclass
 class Game:
@@ -129,53 +66,6 @@ class Report:
     env: list = field(default_factory=list)
     target: dict | None = None      # launcher-bejegyzés a kapcsolókhoz
     switches: dict = field(default_factory=dict)   # lásd switch_info()
-
-
-# --------------------------------------------------------------------------
-# /proc segédek
-# --------------------------------------------------------------------------
-def read_bytes(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return b""
-
-
-def read_text(path):
-    return read_bytes(path).decode("utf-8", "replace").strip()
-
-
-def cmdline(pid):
-    raw = read_bytes(f"/proc/{pid}/cmdline").decode("utf-8", "replace")
-    return [a for a in raw.split("\0") if a]
-
-
-def environ(pid):
-    out = {}
-    for item in read_bytes(f"/proc/{pid}/environ").decode("utf-8", "replace").split("\0"):
-        key, sep, value = item.partition("=")
-        if sep:
-            out[key] = value
-    return out
-
-
-def mapped_files(pid):
-    """A folyamatba leképezett fájlok, betöltési cím szerinti sorrendben."""
-    seen = {}
-    for line in read_bytes(f"/proc/{pid}/maps").decode("utf-8", "replace").splitlines():
-        parts = line.split(None, 5)
-        if len(parts) == 6 and parts[5].startswith("/"):
-            seen.setdefault(parts[5].removesuffix(" (deleted)"))
-    return list(seen)
-
-
-def local_path(pid, path):
-    """Konténerben futó folyamat fájlja -> innen is olvasható útvonal."""
-    for candidate in (f"/proc/{pid}/root{path}", path, path.removeprefix("/run/host")):
-        if os.path.isfile(candidate):
-            return candidate
-    return ""
 
 
 def mask_args(args):
@@ -311,9 +201,6 @@ def name_from_path(exe):
     return parts[-1] if parts else exe
 
 
-GRAPHICS_DLL = re.compile(r"/(d3d(8|9|10core|11|12|12core)|dxgi|vulkan-1|opengl32)\.dll$", re.I)
-
-
 def drop_launcher_stubs(candidates):
     """Ha egy prefixben több Windows-folyamat fut (pl. Unreal indító + a valódi játék),
     csak a grafikát betöltőket tartja meg. candidates: [(Game, prefix, betölt-e grafikát)]"""
@@ -328,17 +215,9 @@ def drop_launcher_stubs(candidates):
 
 
 def find_games():
-    games, uid, windows = [], os.getuid(), []
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-        except OSError:
-            continue
-        args = cmdline(pid)
+    games, windows = [], []
+    for pid, _comm, raw in iter_processes():
+        args = [a.decode("utf-8", "replace") for a in raw if a]
         if not args:
             continue
         if WIN_EXE.match(args[0]):
@@ -527,12 +406,6 @@ def fsr_file_version(name, path, version):
     return ".".join(version.split(".")[:3]), False
 
 
-ANTICHEAT = [
-    (re.compile(r"(easyanticheat.*|start_protected_game)(\.(exe|dll|sys))?\Z", re.I), "Easy Anti-Cheat"),
-    (re.compile(r"(beservice(_x64)?\.exe|beclient(_x64)?\.dll|battleye.*)\Z", re.I), "BattlEye"),
-]
-
-
 def find_upscalers(root, max_dirs=20000):
     """(a mappában lévő felskálázó DLL-ek, végigért-e a keresés, talált anti-cheat rendszerek)"""
     found, anticheat = [], set()
@@ -559,10 +432,6 @@ def find_upscalers(root, max_dirs=20000):
                     break
     found.sort(key=lambda m: (m.category, m.name.lower(), m.path))
     return found, complete, sorted(anticheat)
-
-
-EMBEDDED_MARKERS = rb"Fsr3Upscaler|FSR3UPSCALER_|ffxFsr3|Fsr2Context|FFX_FSR2_|ffxFsr2"
-SKIP_EXE = re.compile(r"(crash|redist|setup|unins|launcher|prereq|vc_?redist|dxsetup)", re.I)
 
 
 def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
@@ -607,9 +476,8 @@ def proton_features(proton_dir):
 @lru_cache(maxsize=1)
 def optiscaler_version():
     """A Proton által legutóbb letöltött OptiScaler-lista legújabb verziója."""
-    path = Path.home() / ".cache/protonfixes/upscalers/manifest.json"
     try:
-        items = json.loads(path.read_text(encoding="utf-8")).get("optiscaler", [])
+        items = json.loads(OPTISCALER_MANIFEST.read_text(encoding="utf-8")).get("optiscaler", [])
         return [i["version"] for i in items if not i.get("is_dev_file")][-1]
     except (OSError, ValueError, KeyError, IndexError, AttributeError):
         return ""
@@ -629,10 +497,8 @@ def switch_info(proton_dir, target, modules, anticheat, embedded=()):
         else:
             blocked[var] = None
     names = {m.name.lower() for m in modules}
-    inputs = [title for title, regex in (
-        ("DLSS", r"nvngx_dlss\.dll"), ("XeSS", r"libxess(_dx11)?\.dll"),
-        ("FSR 3.1+", r"amd_fidelityfx_(dx12|vk|upscaler_dx12)\.dll"), ("FSR 2/3", r"ffx_fsr.*"))
-        if any(re.match(regex + r"\Z", n) for n in names)]
+    inputs = [kind for kind in ("DLSS", "XeSS", "FSR 3.1+", "FSR 2/3")
+              if any(is_dll(kind, n) for n in names)]
     warning = hint = ""
     if anticheat:
         warning = (f"A játékban anti-cheat van ({', '.join(anticheat)}). Az OptiScaler a játékba "
@@ -683,11 +549,7 @@ class InstalledReport:
 
 
 # A telepített játékok táblázatának DLL-oszlopai
-INSTALLED_COLUMNS = [
-    ("FSR", r"amd_fidelityfx_(upscaler_|dx12|vk)|ffx_fsr"), ("DLSS", r"nvngx_dlss\.dll"),
-    ("XeSS", r"libxess(_dx11)?\.dll"),
-    ("Frame gen", r"amd_fidelityfx_framegen|ffx_frameinterp|nvngx_dlssg|libxess_fg"),
-]
+INSTALLED_COLUMNS = [(kind, UPSCALER_DLLS[kind]) for kind in ("FSR", "DLSS", "XeSS", "Frame gen")]
 
 
 def scan_installed():
@@ -813,7 +675,7 @@ def build_verdict(report, pid, env, fsr4_gpu):
     out, mods = report.verdict, report.modules
     upscalers = [m for m in mods if m.category == UPSCALER]
     driver = next((m for m in upscalers if m.name.lower() == "amdxcffx64.dll"), None)
-    fsr = [m for m in upscalers if re.match(r"amd_fidelityfx_(upscaler|dx12|vk)|ffx_fsr", m.name, re.I)]
+    fsr = [m for m in upscalers if is_dll("FSR", m.name)]
     own = [m for m in fsr if m.origin == "Játék"]
     optiscaler = next((m for m in mods if m.label == "OptiScaler"), None)
     requested = (env.get("PROTON_FSR4_UPGRADE", "0") not in ("", "0")
@@ -850,8 +712,8 @@ def build_verdict(report, pid, env, fsr4_gpu):
     elif requested:
         out.append(("warn", "Az FSR 4 upgrade be van állítva, de FSR DLL nincs betöltve."))
 
-    for prefix_re, title in ((r"nvngx_dlss\.dll", "DLSS"), (r"libxess(_dx11)?\.dll", "XeSS")):
-        module = next((m for m in upscalers if re.match(prefix_re, m.name, re.I)), None)
+    for title in ("DLSS", "XeSS"):
+        module = next((m for m in upscalers if is_dll(title, m.name)), None)
         if module:
             out.append(("info", f"{title} {module.version or '?'} is be van töltve."))
     for module in mods:
