@@ -637,38 +637,9 @@ class Window(QMainWindow):
                 QMessageBox.warning(self, "Mentési hiba", str(exc))
 
 
-def run_gui(screenshot: str | None = None) -> int:
+def run_gui() -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Game Inspector")
     window = Window()
     window.show()
-    if screenshot:                                # fejlesztői ellenőrzés
-        window.scan()
-        if not discovery.find_games():            # futó játék nélkül saját magát méri
-            window.perf.follow(os.getpid(), "önteszt")
-
-        samples = int(os.environ.get("GAME_INSPECTOR_SHOT_SAMPLES", "8"))
-
-        def shoot():
-            if window.installed is None or len(window.perf.plot.samples) < samples:
-                return
-            timer.stop()
-            if samples >= 60:                     # egy percnyi adat: 1 perces nézet
-                window.perf.choice.setCurrentIndex(0)
-            for index in range(window.tabs.count()):
-                window.tabs.setCurrentIndex(index)
-                app.processEvents()
-                window.grab().save(f"{screenshot}_{index}.png")
-            window.pages.setCurrentIndex(1)
-            window.lib_search.setText(os.environ.get("GAME_INSPECTOR_SHOT_FILTER", ""))
-            wanted = os.environ.get("GAME_INSPECTOR_SHOT_ROW", "")
-            rows = [r for r in range(window.lib_proxy.rowCount())
-                    if window.lib_proxy.index(r, 0).data() == wanted]
-            window.lib_table.selectRow(rows[0] if rows else 0)
-            app.processEvents()
-            window.grab().save(f"{screenshot}_lib.png")
-            window.close()
-        timer = QTimer(interval=200)
-        timer.timeout.connect(shoot)
-        timer.start()
     return app.exec()

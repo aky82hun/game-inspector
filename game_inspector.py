@@ -36,9 +36,9 @@ __all__ = [
 ]
 
 
-def run_gui(screenshot: str | None = None) -> int:
+def run_gui() -> int:
     import gui                                    # a PySide6 csak a felülethez kell
-    return gui.run_gui(screenshot)
+    return gui.run_gui()
 
 
 def print_installed(as_json: bool) -> None:
@@ -75,14 +75,13 @@ def main() -> int:
     parser.add_argument("--installed", action="store_true",
                         help="telepített játékok és felskálázó DLL-jeik")
     parser.add_argument("--json", action="store_true", help="JSON kimenet")
-    parser.add_argument("--screenshot", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.installed:
         print_installed(args.json)
         return 0
     if not (args.list or args.pid or args.first):
-        return run_gui(args.screenshot)
+        return run_gui()
     games = find_games()
     if args.list:
         for listed in games:
