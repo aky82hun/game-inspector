@@ -12,6 +12,7 @@ a Heroic vagy a Steam játékonkénti beállításába (lásd indicator.py).
 """
 
 import argparse
+import contextlib
 import html
 import json
 import mmap
@@ -82,7 +83,7 @@ KNOWN = [
     (r"bink2w64\.dll", "Videó", "Bink Video"),
     (r"unityplayer\.(dll|so)", "Motor", "Unity"),
 ]
-KNOWN = [(re.compile(p + r"\Z", re.I), c, l) for p, c, l in KNOWN]
+KNOWN = [(re.compile(p + r"\Z", re.I), category, label) for p, category, label in KNOWN]
 
 ENV_PREFIXES = (
     "PROTON", "WINE", "DXVK", "VKD3D", "MESA", "RADV", "AMD_", "ACO_", "VK_",
@@ -375,7 +376,7 @@ def find_games():
 @lru_cache(maxsize=1)
 def gpu_names():
     try:
-        out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     return [line.split(": ", 1)[1] for line in out.splitlines()
@@ -386,7 +387,7 @@ def gpu_names():
 def mesa_version():
     try:
         out = subprocess.run(["pacman", "-Q", "mesa"], capture_output=True, text=True,
-                             timeout=5).stdout.split()
+                             timeout=5, check=False).stdout.split()
         return out[1] if len(out) > 1 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -578,7 +579,7 @@ def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
         for name in files:
             path = os.path.join(directory, name)
             lower = name.lower()
-            if unity and (lower == "global-metadata.dat" or lower == "assembly-csharp.dll"
+            if unity and (lower in ("global-metadata.dat", "assembly-csharp.dll")
                           or re.search(r"fsr|fidelity|upscal", lower)):
                 kind = "Unity-port"
             elif lower.endswith(".exe") and not SKIP_EXE.search(lower):
@@ -763,10 +764,8 @@ def game_settings(prefix):
         return []
     files = []
     for path in base.glob("*/AppData/Local/**/GameUserSettings.ini"):
-        try:
+        with contextlib.suppress(OSError):
             files.append((path.stat().st_mtime, path))
-        except OSError:
-            pass
     if not files:
         return []
     path = max(files)[1]

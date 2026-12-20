@@ -1,6 +1,7 @@
 """Kapcsoló azonnali érvényesítése: a játék leállítása, a launcher bezárása,
 a beállítás beírása, majd a launcher és a játék újraindítása."""
 
+import contextlib
 import json
 import os
 import signal
@@ -85,10 +86,8 @@ def prefix_pids(prefix):
 
 def _signal(pids, sig):
     for pid in pids:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.kill(pid, sig)
-        except ProcessLookupError:
-            pass
 
 
 def stop_game(game, grace=10, settle=20):

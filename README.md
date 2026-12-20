@@ -1,5 +1,7 @@
 # Game Inspector
 
+[![CI](https://github.com/aky82hun/game-inspector/actions/workflows/ci.yml/badge.svg)](https://github.com/aky82hun/game-inspector/actions/workflows/ci.yml)
+
 Linuxos (PySide6) program, amely megmutatja, milyen DLL-eket és felskálázókat (FSR, DLSS, XeSS)
 használ egy Protonnal vagy Wine-nal futó játék.
 
@@ -54,11 +56,18 @@ a Flatpak-változatot nem. CachyOS-en, Radeon RX 9070 sorozatú kártyával kés
 ```sh
 # Arch / CachyOS
 sudo pacman -S pyside6
-# más rendszeren: pip install PySide6
+# más rendszeren: pip install PySide6-Essentials
 
 git clone https://github.com/aky82hun/game-inspector.git
 cd game-inspector
 ./game_inspector.py
+```
+
+Csomagként is telepíthető, ekkor a `game-inspector` parancs bárhonnan indítja
+(a `[gui]` a PySide6-ot is telepíti; parancssori módhoz elhagyható):
+
+```sh
+pipx install "./game-inspector[gui]"
 ```
 
 ## Indítás menüből
@@ -115,7 +124,10 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
 
 ```sh
 python3 -m unittest
+ruff check
 ```
+
+A GitHub Actions minden feltöltésnél lefuttatja mindkettőt (Ubuntu, Python 3.10 és 3.13).
 
 ## Licenc
 

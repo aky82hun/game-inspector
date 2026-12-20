@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "game-inspector"
+version = "0.1.0"
+description = "Protonnal vagy Wine-nal futó játékok DLL-jei és felskálázói (FSR, DLSS, XeSS), OptiScaler- és FSR 4-kapcsolók"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Environment :: X11 Applications :: Qt",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.5"]       # QtCore, QtGui, QtWidgets elég
+
+[project.scripts]
+game-inspector = "game_inspector:main"
+
+[project.urls]
+Homepage = "https://github.com/aky82hun/game-inspector"
+
+[tool.setuptools]
+py-modules = ["game_inspector", "indicator", "library", "perf", "restart"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "PL"]
+ignore = [
+    # Szándékos: a PySide6 csak a GUI-hoz kell, a parancssori mód nélküle is fut.
+    "PLC0415",
+    # Mágikus számok: a review szerint nem szükséges.
+    "PLR2004",
+    # Bonyolultság: a game_inspector.py szétbontása (review S1/S5) után újranézni.
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917",
+]
