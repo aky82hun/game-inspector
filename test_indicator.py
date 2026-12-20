@@ -1,5 +1,7 @@
 """Tesztek ideiglenes mappában; a valódi Heroic/Steam fájlokat nem írják."""
+import builtins
 import json
+import os
 import tempfile
 import threading
 import time
@@ -143,6 +145,41 @@ class Tests(unittest.TestCase):
         state = ind.load_state()
         self.assertIn("written", state["heroic:g"])
         self.assertTrue(state["steam:20"]["wanted"])
+
+    def test_apply_pending_reads_vdf_once(self):
+        """H3: egy apply_pending több Steam-kérésnél is legfeljebb egyszer olvassa a
+        localconfig.vdf-et, és az utána következő állapotlekérdezés már nem olvassa."""
+        for appid in ("10", "20", "40"):
+            ind.request({"launcher": "steam", "id": appid}, appid, True)
+        old = self.vdf.stat().st_mtime - 3600            # régóta nem módosult fájl
+        os.utime(self.vdf, (old, old))
+        real_open, reads = builtins.open, []
+
+        def counting_open(file, mode="r", *args, **kwargs):
+            if "b" not in mode and "w" not in mode and os.path.realpath(file) == str(self.vdf):
+                reads.append(mode)                       # a mentés (copy2) bináris, nem számít
+            return real_open(file, mode, *args, **kwargs)
+
+        with mock.patch.object(builtins, "open", counting_open):
+            self.assertEqual(ind.apply_pending(), {})
+            self.assertLessEqual(len(reads), 1)
+            for appid in ("10", "20", "40"):
+                self.assertTrue(ind.is_enabled({"launcher": "steam", "id": appid}))
+            self.assertLessEqual(len(reads), 1)
+
+    def test_cache_sees_outside_change(self):
+        """A launcher saját módosítását a gyorsítótár ellenére is észre kell venni."""
+        target = {"launcher": "steam", "id": "40"}
+        old = self.vdf.stat().st_mtime - 3600
+        os.utime(self.vdf, (old, old))
+        self.assertFalse(ind.is_enabled(target))
+        text = self.vdf.read_text().replace('"-dx12"', '"PROTON_FSR4_INDICATOR=1 %command%"')
+        self.vdf.write_text(text)
+        os.utime(self.vdf, (old + 1, old + 1))          # más időbélyeg, régi fájl
+        self.assertTrue(ind.is_enabled(target))
+        text = text.replace("PROTON_FSR4_INDICATOR=1", "PROTON_FSR4_INDICATOR=0")
+        self.vdf.write_text(text)                        # azonos méret, friss fájl
+        self.assertFalse(ind.is_enabled(target))
 
     def test_old_state_file(self):
         ind.STATE_DIR.mkdir(parents=True)

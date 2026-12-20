@@ -6,6 +6,7 @@ módosításkor felülírja a fájlt. Ezért a kérés előbb egy saját állapo
 a launcher konfigjába pedig csak akkor, amikor a launcher nem fut.
 """
 
+import copy
 import functools
 import json
 import os
@@ -29,9 +30,54 @@ class IndicatorError(Exception):
     pass
 
 
+# Beolvasott fájlok: {(valódi útvonal, fajta): (bélyeg, érték)}. A GUI 3 másodpercenként
+# lekérdezi a kapcsolók állapotát; a több MB-os localconfig.vdf-et ne olvassa újra feleslegesen.
+_CACHE, _CACHE_LOCK = {}, threading.Lock()
+_RACY_NS = 2_000_000_000
+
+
+def _stamp(path):
+    st = os.stat(path)
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _cached(path, kind, parse):
+    """A fájl feldolgozott tartalma; csak akkor olvassa újra, ha a fájl megváltozott.
+    A friss (2 mp-en belül módosított) fájlt nem jegyzi meg: az időbélyeg felbontása
+    miatt egy gyors, azonos méretű újraírás különben észrevétlen maradna."""
+    path = os.path.realpath(path)
+    stamp = _stamp(path)
+    with _CACHE_LOCK:
+        hit = _CACHE.get((path, kind))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    with open(path, encoding="utf-8", newline="") as f:
+        value = parse(f.read())
+    with _CACHE_LOCK:
+        if time.time_ns() - stamp[2] > _RACY_NS:
+            _CACHE[path, kind] = (stamp, value)
+        else:
+            _CACHE.pop((path, kind), None)
+    return value
+
+
+def _remember(path, kind, value):
+    """A saját írásunk eredménye: ismerjük a tartalmat, nem kell visszaolvasni."""
+    path = os.path.realpath(path)
+    with _CACHE_LOCK:
+        _CACHE[path, kind] = (_stamp(path), value)
+
+
+def _forget(path):
+    path = os.path.realpath(path)
+    with _CACHE_LOCK:
+        for key in [k for k in _CACHE if k[0] == path]:
+            del _CACHE[key]
+
+
 def _load_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return copy.deepcopy(_cached(path, "json", json.loads))   # a hívó módosíthatja
     except (OSError, ValueError):
         return default
 
@@ -47,6 +93,7 @@ def _write(path, text, backup=True):
         shutil.copy2(path, folder / f"{path.name}.{time.time_ns()}")
         for old in sorted(folder.glob(path.name + ".*"))[:-10]:
             old.unlink()
+    _forget(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
@@ -239,21 +286,39 @@ def _steam_locate(text, appid):
     return span, start
 
 
-def _steam_text():
+class _Vdf:
+    """A localconfig.vdf szövege és a már megkeresett játékok helye (egy tokenizálás játékonként)."""
+
+    def __init__(self, text):
+        self.text, self.found = text, {}
+
+    def locate(self, appid):
+        if appid not in self.found:
+            try:
+                self.found[appid] = _steam_locate(self.text, appid)
+            except IndicatorError as exc:
+                self.found[appid] = str(exc)
+        result = self.found[appid]
+        if isinstance(result, str):
+            raise IndicatorError(result)
+        return result
+
+
+def _steam_vdf():
     path = _steam_path()
-    with open(path, encoding="utf-8", newline="") as f:
-        return path, f.read()
+    return path, _cached(path, "vdf", _Vdf)
 
 
 def _steam_get(appid):
-    _, text = _steam_text()
-    span, _ = _steam_locate(text, appid)
-    return re.sub(r"\\(.)", r"\1", text[slice(*span)]) if span else None
+    _, vdf = _steam_vdf()
+    span, _ = vdf.locate(appid)
+    return re.sub(r"\\(.)", r"\1", vdf.text[slice(*span)]) if span else None
 
 
 def _steam_set(appid, value):
-    path, text = _steam_text()
-    span, start = _steam_locate(text, appid)
+    path, vdf = _steam_vdf()
+    text = vdf.text
+    span, start = vdf.locate(appid)
     escaped = (value or "").replace("\\", "\\\\").replace('"', '\\"')
     if span:
         text = text[:span[0]] + escaped + text[span[1]:]
@@ -261,6 +326,7 @@ def _steam_set(appid, value):
         text = text[:start] + '\n' + '\t' * 6 + f'"LaunchOptions"\t\t"{escaped}"' + text[start:]
     _steam_locate(text, appid)                             # írás előtt: még mindig ép?
     _write(path, text)
+    _remember(path, "vdf", _Vdf(text))
 
 
 def _steam_with(value, enabled, var):

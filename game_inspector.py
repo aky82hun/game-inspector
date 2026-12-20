@@ -988,6 +988,52 @@ def running_targets():
     return out
 
 
+LAUNCHER_NAMES = {"heroic": "Heroic", "steam": "Steam"}
+SWITCH_VARS = (indicator.OPTISCALER, indicator.VAR)
+
+
+def switch_status(entry, error=None):
+    """Egy kapcsoló állapota szövegesen (a launcher beállítását olvassa)."""
+    if error:
+        return error
+    try:
+        done = indicator.is_enabled(entry, entry["var"]) == entry["wanted"]
+    except (indicator.IndicatorError, OSError, UnicodeError) as exc:
+        return str(exc)
+    name = LAUNCHER_NAMES[entry["launcher"]]
+    if done:
+        return f"beállítva ({name}), a következő indítástól érvényes."
+    return (f"függőben: lépj ki teljesen a {name} programból (a tálcáról is), "
+            "és hagyd nyitva ezt az ablakot, akkor íródik be.")
+
+
+def poll(restarting, targets, pid):
+    """A GUI rendszeres frissítéséhez szükséges összes fájl- és /proc-olvasás egy helyen,
+    hogy háttérszálon fusson. targets: a kapcsolósávok játékai, pid: az elemzett játék."""
+    result = {"error": "", "state": {}, "status": {}, "wanted": {}}
+    try:
+        # Újraindítás közben a háttérszál írja be; a kettő a zár miatt nem futna egyszerre,
+        # de így a beírás az újraindítás menetében marad.
+        errors = {} if restarting else indicator.apply_pending()
+        state = indicator.load_state()
+    except (indicator.IndicatorError, OSError) as exc:
+        result["error"] = str(exc)
+    else:
+        result["state"] = state
+        result["status"] = {key: switch_status(entry, errors.get(key)) for key, entry in state.items()}
+        for target in targets:
+            for var in SWITCH_VARS:
+                try:
+                    value = indicator.wanted(target, var)
+                except (indicator.IndicatorError, OSError, UnicodeError) as exc:
+                    value = str(exc)
+                result["wanted"][indicator.key_of(target, var)] = value
+    result["optiscaler"] = optiscaler_version()
+    result["games"] = find_games()
+    result["pid"], result["live"] = pid, live_stats(pid) if pid else []
+    return result
+
+
 def report_text(report, all_modules=False):
     lines = [report.game.name, "=" * len(report.game.name), ""]
     marks = {"ok": "[OK]", "warn": "[!]", "info": "[i]"}
@@ -1072,28 +1118,43 @@ def run_gui(screenshot=None):
             if self.window.set_indicator(self.target, self.name, on, var):
                 self.window.offer_restart(self.target, self.name)
 
+        def show_box(self, var, box, reason, error, notes):
+            """Egy jelölőnégyzet beállítása; True, ha a launcher beállítása még nincs kiolvasva."""
+            label = indicator.LABELS[var]
+            if not self.target or reason or error:
+                box.setEnabled(False)
+                box.setChecked(False)
+                if reason and self.target:
+                    notes.append(f"{label}: {reason}")
+                return False
+            # A launcher beállítását a háttérben futó lekérdezés olvassa ki (Window.poll).
+            key = indicator.key_of(self.target, var)
+            value = self.window.wanted.get(key)
+            if value is None:
+                box.setEnabled(False)
+                return True
+            if isinstance(value, str):
+                box.setEnabled(False)
+                notes.append(f"{label}: {value}")
+                return False
+            box.setChecked(value)
+            box.setEnabled(not self.window.restarting)
+            status = self.window.toggle_status.get(key)
+            if status:
+                notes.append(f"{label}: {status}")
+            return False
+
         def refresh(self, error=""):
             notes = [error] if error else []
             blocked = self.info.get("blocked", {})
+            missing = False
             for var, box in self.boxes.items():
-                label, reason = indicator.LABELS[var], blocked.get(var)
-                if not self.target or reason or error:
-                    box.setEnabled(False)
-                    box.setChecked(False)
-                    if reason and self.target:
-                        notes.append(f"{label}: {reason}")
-                    continue
-                try:
-                    box.setChecked(indicator.wanted(self.target, var))
-                    box.setEnabled(True)
-                    status = self.window.toggle_status.get(indicator.key_of(self.target, var))
-                    if status:
-                        notes.append(f"{label}: {status}")
-                except (indicator.IndicatorError, OSError, UnicodeError) as exc:
-                    box.setEnabled(False)
-                    notes.append(f"{label}: {exc}")
+                missing |= self.show_box(var, box, blocked.get(var), error, notes)
+            if missing:
+                notes.append("Beállítás olvasása…")
+                self.window.poll()
             if self.target and not error and not blocked.get(indicator.OPTISCALER):
-                version = optiscaler_version()
+                version = self.window.optiscaler
                 if self.boxes[indicator.OPTISCALER].isChecked():
                     notes.append(f"OptiScaler{' ' + version if version else ''}: a Proton tölti le "
                                  "induláskor; játék közben az Insert billentyűvel nyílik a menüje.")
@@ -1109,18 +1170,20 @@ def run_gui(screenshot=None):
         restart_progress = Signal(str)
         restart_done = Signal(str)               # hibaüzenet, vagy üres
         scanned = Signal(object, str)            # InstalledReport lista, hiba
+        polled = Signal(object)                  # a poll() eredménye
 
         def __init__(self):
             super().__init__()
             self.setWindowTitle("Game Inspector")
             self.resize(1250, 800)
             self.report, self.request, self.busy = None, 0, False
-            self.analyzed.connect(self.on_analyzed)
-            self.scanned.connect(self.on_scanned)
             self.installed, self.scanning = None, False
-            self.toggle_status, self.restarting = {}, False
-            self.restart_progress.connect(lambda text: self.statusBar().showMessage(text))
-            self.restart_done.connect(self.on_restart_done)
+            self.toggle_status, self.restarting, self.wanted, self.optiscaler = {}, False, {}, ""
+            self.polling = self.poll_again = False         # háttérben fut / újra kell futtatni
+            for signal, slot in ((self.analyzed, self.on_analyzed), (self.scanned, self.on_scanned),
+                                 (self.polled, self.on_polled), (self.restart_done, self.on_restart_done),
+                                 (self.restart_progress, lambda text: self.statusBar().showMessage(text))):
+                signal.connect(slot)
 
             self.games = QListWidget()
             self.games.currentItemChanged.connect(lambda *_: self.start_analysis())
@@ -1385,31 +1448,52 @@ def run_gui(screenshot=None):
                                                             entry["var"]))
 
         def update_indicator(self):
-            """Függő kérések beírása, ha lehet, majd a kapcsolók frissítése."""
-            launchers = {"heroic": "Heroic", "steam": "Steam"}
-            try:
-                # Újraindítás közben a háttérszál írja be, ne fussanak egyszerre.
-                errors = {} if self.restarting else indicator.apply_pending()
-                state = indicator.load_state()
-            except (indicator.IndicatorError, OSError) as exc:
-                for bar in (self.running_bar, self.installed_bar):
-                    bar.refresh(str(exc))
+            """Függő kérések beírása, ha lehet, majd a kapcsolók frissítése (háttérszálon)."""
+            self.poll()
+
+        def tick(self):
+            self.poll()
+
+        def poll(self):
+            """A fájlok és a /proc olvasása háttérszálon; az eredményt az on_polled rajzolja ki."""
+            if self.polling:
+                self.poll_again = True
                 return
+            self.polling, self.poll_again = True, False
+            restarting = self.restarting
+            targets = [bar.target for bar in (self.running_bar, self.installed_bar) if bar.target]
+            pid = self.report.game.pid if self.report else None
 
-            def status(key, entry):
-                if key in errors:
-                    return errors[key]
+            def work():
                 try:
-                    done = indicator.is_enabled(entry, entry["var"]) == entry["wanted"]
-                except (indicator.IndicatorError, OSError, UnicodeError) as exc:
-                    return str(exc)
-                name = launchers[entry["launcher"]]
-                if done:
-                    return f"beállítva ({name}), a következő indítástól érvényes."
-                return (f"függőben: lépj ki teljesen a {name} programból (a tálcáról is), "
-                        "és hagyd nyitva ezt az ablakot, akkor íródik be.")
+                    result = poll(restarting, targets, pid)
+                # Bármilyen hiba: a polling jelző ne ragadjon be, különben leáll a frissítés.
+                except Exception as exc:  # noqa: BLE001
+                    result = {"fatal": f"{type(exc).__name__}: {exc}"}
+                self.polled.emit(result)
+            threading.Thread(target=work, daemon=True).start()
 
-            self.toggle_status = {key: status(key, entry) for key, entry in state.items()}
+        def on_polled(self, result):
+            self.polling = False
+            if "fatal" in result:
+                self.statusBar().showMessage(f"Frissítési hiba: {result['fatal']}", 8000)
+            else:
+                self.show_switches(result)
+                self.show_games(result["games"])
+                if self.report and self.report.game.pid == result["pid"]:
+                    rows = result["live"]
+                    self.live.setText("   ·   ".join(f"{k}: {v}" for k, v in rows) if rows
+                                      else "A játék már nem fut (az utolsó elemzés látszik).")
+            if self.poll_again:
+                self.poll()
+
+        def show_switches(self, result):
+            self.wanted, self.optiscaler = result["wanted"], result["optiscaler"]
+            if result["error"]:
+                for bar in (self.running_bar, self.installed_bar):
+                    bar.refresh(result["error"])
+                return
+            state, self.toggle_status = result["state"], result["status"]
             rows = [(key, entry, self.toggle_status[key]) for key, entry in state.items()]
             if rows != getattr(self, "flagged_rows", None):
                 self.flagged_rows = rows
@@ -1430,9 +1514,7 @@ def run_gui(screenshot=None):
             self.running_bar.refresh()
             self.installed_bar.refresh()
 
-        def tick(self):
-            self.update_indicator()
-            games = find_games()
+        def show_games(self, games):
             old = [self.games.item(i).data(Qt.ItemDataRole.UserRole).pid
                    for i in range(self.games.count())]
             if [g.pid for g in games] != old:
@@ -1455,10 +1537,6 @@ def run_gui(screenshot=None):
             if not games and not self.report:
                 self.summary.setHtml("<h2>Nem fut játék</h2><p>Indíts el egyet, "
                                      "pár másodpercen belül megjelenik a listában.</p>")
-            if self.report:
-                rows = live_stats(self.report.game.pid)
-                self.live.setText("   ·   ".join(f"{k}: {v}" for k, v in rows) if rows
-                                  else "A játék már nem fut (az utolsó elemzés látszik).")
 
         def start_analysis(self):
             item = self.games.currentItem()
