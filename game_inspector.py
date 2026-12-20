@@ -310,8 +310,24 @@ def name_from_path(exe):
     return parts[-1] if parts else exe
 
 
+GRAPHICS_DLL = re.compile(r"/(d3d(8|9|10core|11|12|12core)|dxgi|vulkan-1|opengl32)\.dll$", re.I)
+
+
+def drop_launcher_stubs(candidates):
+    """Ha egy prefixben több Windows-folyamat fut (pl. Unreal indító + a valódi játék),
+    csak a grafikát betöltőket tartja meg. candidates: [(Game, prefix, betölt-e grafikát)]"""
+    by_prefix = {}
+    for game, prefix, graphics in candidates:
+        by_prefix.setdefault(prefix, []).append((game, graphics))
+    kept = []
+    for prefix, items in by_prefix.items():
+        drawing = [game for game, graphics in items if graphics]
+        kept += drawing if prefix and drawing else [game for game, _ in items]
+    return kept
+
+
 def find_games():
-    games, uid = [], os.getuid()
+    games, uid, windows = [], os.getuid(), []
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
             continue
@@ -329,8 +345,12 @@ def find_games():
             if IGNORED_EXE.search(base) or re.match(r"^c:[\\/]windows[\\/]", args[0], re.I):
                 continue
             # Az umu/proton indítók parancssora Linux-útvonallal kezdődik, ide nem jutnak.
-            name = steam_name(environ(pid)) or name_from_path(args[0])
-            games.append(Game(pid, name, args[0], "Proton/Wine"))
+            env = environ(pid)
+            name = steam_name(env) or name_from_path(args[0])
+            prefix = os.path.realpath(env.get("STEAM_COMPAT_DATA_PATH") or env.get("WINEPREFIX") or "/")
+            graphics = any(GRAPHICS_DLL.search(p) for p in mapped_files(pid))
+            windows.append((Game(pid, name, args[0], "Proton/Wine"), prefix if prefix != "/" else "",
+                            graphics))
             continue
         env = environ(pid)
         appid = env.get("SteamAppId", "0")
@@ -345,6 +365,7 @@ def find_games():
             continue
         if any(re.search(r"/lib(vulkan|GL|GLX|EGL)\.so", p) for p in mapped_files(pid)):
             games.append(Game(pid, steam_name(env) or name_from_path(exe), exe, "Natív"))
+    games += drop_launcher_stubs(windows)
     return sorted(games, key=lambda g: (g.name.lower(), g.pid))
 
 
@@ -430,7 +451,8 @@ def module_origin(path, prefix, proton, root):
     if proton and path.startswith(proton):
         return "Proton"
     if prefix and path.startswith(prefix):
-        return "Prefix"
+        # Ide a Proton tölti le az OptiScalert és a hozzá tartozó felskálázókat.
+        return "Proton-letöltés" if "/system32/umu/" in path_l else "Prefix"
     if root and path.startswith(root):
         return "Játék"
     if path_l.startswith(("/usr/", "/run/host", "/lib")):
@@ -538,6 +560,42 @@ def find_upscalers(root, max_dirs=20000):
     return found, complete, sorted(anticheat)
 
 
+EMBEDDED_MARKERS = rb"Fsr3Upscaler|FSR3UPSCALER_|ffxFsr3|Fsr2Context|FFX_FSR2_|ffxFsr2"
+SKIP_EXE = re.compile(r"(crash|redist|setup|unins|launcher|prereq|vc_?redist|dxsetup)", re.I)
+
+
+def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
+    """A játékba fordított FSR 2/3 (DLL nélkül): ["FSR 3 (Unity-port)", ...].
+    Csak a valószínű fájlokat olvassa: Unity metaadat és felügyelt DLL-ek, nagy exe-k."""
+    if not root or root.count("/") < 2:
+        return []
+    found = set()
+    base = root.rstrip("/").count("/")
+    for directory, dirs, files in os.walk(root):
+        if directory.count("/") - base >= max_depth:
+            dirs[:] = []
+        unity = directory.endswith(("il2cpp_data/Metadata", "_Data/Managed"))
+        for name in files:
+            path = os.path.join(directory, name)
+            lower = name.lower()
+            if unity and (lower == "global-metadata.dat" or lower == "assembly-csharp.dll"
+                          or re.search(r"fsr|fidelity|upscal", lower)):
+                kind = "Unity-port"
+            elif lower.endswith(".exe") and not SKIP_EXE.search(lower):
+                try:
+                    if os.path.getsize(path) < min_exe:
+                        continue
+                except OSError:
+                    continue
+                kind = "a játék exe-jében"
+            else:
+                continue
+            for hit in scan_file(path, EMBEDDED_MARKERS):
+                version = "3" if b"3" in hit else "2"
+                found.add(f"FSR {version} ({kind})")
+    return sorted(found)
+
+
 @lru_cache(maxsize=32)
 def proton_features(proton_dir):
     """Mely kapcsolókat ismeri ez a Proton (a szkriptjéből)."""
@@ -556,7 +614,7 @@ def optiscaler_version():
         return ""
 
 
-def switch_info(proton_dir, target, modules, anticheat):
+def switch_info(proton_dir, target, modules, anticheat, embedded=()):
     """A kapcsolók állapota egy játékhoz:
     blocked: {változó: miért nem kapcsolható vagy None}, opti: rövid értékelés,
     warning: megerősítést kérő figyelmeztetés, hint: tájékoztatás."""
@@ -578,15 +636,23 @@ def switch_info(proton_dir, target, modules, anticheat):
     if anticheat:
         warning = (f"A játékban anti-cheat van ({', '.join(anticheat)}). Az OptiScaler a játékba "
                    "töltődik, ezért online módban kitiltást okozhat. Csak offline használd.")
-    if not inputs:
+    if not inputs and embedded:
+        hint = (f"Csak a játékba fordított {', '.join(embedded)} van; ezt az OptiScaler "
+                "valószínűleg nem tudja lecserélni.")
+    elif not inputs:
         hint = ("Nem látszik DLSS, XeSS vagy FSR DLL. Az OptiScaler csak akkor ér valamit, ha a "
                 "játék menüjében van ilyen felskálázó (pl. beépített FSR 2/3).")
+    elif embedded and not any(i.startswith("FSR") for i in inputs):
+        hint = (f"A menüben látható FSR a játékba fordított {', '.join(embedded)}; az OptiScalert "
+                f"a(z) {' vagy '.join(inputs)} opcióval használd, az FSR-t ez váltja ki.")
     if blocked[indicator.OPTISCALER] and target:
         opti = "Proton nem támogatja"
     elif anticheat:
         opti = "Anti-cheat!"
     elif inputs:
         opti = f"Kipróbálható ({', '.join(inputs)})"
+    elif embedded:
+        opti = "Valószínűleg nem (beépített FSR)"
     else:
         opti = "Nincs látható bemenet"
     return {"blocked": blocked, "opti": opti, "warning": warning, "hint": hint}
@@ -602,6 +668,7 @@ class InstalledReport:
     anticheat: list = field(default_factory=list)
     target: dict | None = None
     switches: dict = field(default_factory=dict)
+    embedded: list = field(default_factory=list)    # játékba fordított FSR
 
     def versions(self, pattern):
         found = set()
@@ -641,9 +708,13 @@ def scan_installed():
             fsr4 = "Nem (régebbi FSR)"
         else:
             fsr4 = "Nincs FSR DLL"
+        embedded = embedded_upscalers(root)
+        if embedded and fsr4 == "Nincs FSR DLL":
+            fsr4 = "Nem (beépített FSR)"
         target = ({"launcher": game.launcher.lower(), "id": game.app_id} if game.app_id else None)
         out.append(InstalledReport(game, root, modules, complete, fsr4, anticheat, target,
-                                   switch_info(game.proton_dir, target, modules, anticheat)))
+                                   switch_info(game.proton_dir, target, modules, anticheat, embedded),
+                                   embedded))
     return out
 
 
@@ -743,13 +814,26 @@ def build_verdict(report, pid, env, fsr4_gpu):
     out, mods = report.verdict, report.modules
     upscalers = [m for m in mods if m.category == UPSCALER]
     driver = next((m for m in upscalers if m.name.lower() == "amdxcffx64.dll"), None)
-    own = [m for m in upscalers
-           if re.match(r"amd_fidelityfx_(upscaler|dx12|vk)|ffx_fsr", m.name, re.I)]
+    fsr = [m for m in upscalers if re.match(r"amd_fidelityfx_(upscaler|dx12|vk)|ffx_fsr", m.name, re.I)]
+    own = [m for m in fsr if m.origin == "Játék"]
+    optiscaler = next((m for m in mods if m.label == "OptiScaler"), None)
     requested = (env.get("PROTON_FSR4_UPGRADE", "0") not in ("", "0")
                  or "fsr4" in env.get("WINE_UPSCALER_REPLACE", ""))
 
     own_text = ", ".join(sorted({fsr_version(pid, m)[0] or "?" for m in own}))
-    if driver:
+    if optiscaler:
+        upscaler = [fsr_version(pid, m)[0] for m in fsr if m.name.lower().startswith(
+            "amd_fidelityfx_upscaler") and fsr_version(pid, m)[0]]
+        best = max(upscaler, key=lambda v: tuple(map(int, v.split("."))), default="")
+        text = f"OptiScaler aktív ({optiscaler.version or '?'})."
+        if best:
+            text += (f" Elérhető felskálázó: FSR {best}, amit a Proton tett mellé. "
+                     "A modellt az OptiScaler menüjében (Insert) választhatod ki.")
+        out.append(("ok", text))
+        if driver:
+            out.append(("info", f"Az FSR {fsr_version(pid, driver)[0] or '4.x'} driver DLL is be van "
+                                "töltve (a Proton FSR 4 upgrade-je)."))
+    elif driver:
         version = fsr_version(pid, driver)[0] or "ismeretlen 4.x"
         if own:
             out.append(("ok", f"FSR upgrade betöltve: a játék saját FSR-je {own_text}, "
@@ -772,7 +856,8 @@ def build_verdict(report, pid, env, fsr4_gpu):
         if module:
             out.append(("info", f"{title} {module.version or '?'} is be van töltve."))
     for module in mods:
-        if module.label in ("OptiScaler", "ReShade", "Special K"):
+        if module.label in ("ReShade", "Special K") or (module.label == "OptiScaler"
+                                                         and module is not optiscaler):
             out.append(("info", f"{module.label} aktív ({module.name} {module.version})."))
     if any(m.category == FRAMEGEN for m in mods):
         out.append(("info", "Frame generation DLL be van töltve; hogy be is van-e kapcsolva, "
@@ -835,7 +920,7 @@ def analyze(game):
     for module in modules:
         if module.category in (UPSCALER, FRAMEGEN):
             text = f"{module.label}, fájlverzió {module.version or '?'}"
-            if re.match(r"amd|ffx", module.name, re.I):
+            if re.match(r"amd|ffx", module.name, re.I) and "loader" not in module.name.lower():
                 version, guess = fsr_version(pid, module)
                 if version:
                     text += f" → FSR {version}" + (" (a DLL-ből kiolvasva)" if guess else "")
@@ -867,12 +952,24 @@ def analyze(game):
     system.append(("Kernel", os.uname().release))
     report.sections.append(("Rendszer", system))
 
+    embedded = embedded_upscalers(root)
+    if embedded:
+        if any(m.label == "OptiScaler" for m in modules):
+            note = ("Az OptiScaler ezt nem cseréli; a játék menüjében a DLSS vagy XeSS opciót "
+                    "választva viszont azt az OptiScaler FSR-re cseréli.")
+        else:
+            note = "Ez nem külön DLL, ezért a Proton nem tudja FSR 4-re cserélni."
+        report.verdict.insert(0, ("info", f"A játékba fordított felskálázó: {', '.join(embedded)}. "
+                                          + note))
+        report.verdict[:] = [v for v in report.verdict
+                             if not v[1].startswith(("Az FSR 4 upgrade be van állítva, de FSR DLL",
+                                                     "Nincs ismert felskálázó DLL"))]
     if anticheat:
         report.verdict.append(("warn", f"Anti-cheat a játék mappájában: {', '.join(anticheat)}."))
     report.target = indicator.find_target(env, exe_path) if proton else None
     report.switches = switch_info(proton, report.target,
                                   [m for m in modules if m.category in (UPSCALER, FRAMEGEN)] + found,
-                                  anticheat)
+                                  anticheat, embedded)
     report.env = sorted((k, "***" if SECRET.search(k) else v) for k, v in env.items()
                         if k.startswith(ENV_PREFIXES))
     return report
@@ -915,7 +1012,7 @@ def run_gui(screenshot=None):
     from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer, Signal
     from PySide6.QtGui import QStandardItem, QStandardItemModel
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+        QApplication, QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
         QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
         QTableView, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -940,12 +1037,13 @@ def run_gui(screenshot=None):
     class ToggleBar(QWidget):
         """OptiScaler és FSR 4 jelző egy játékhoz (a következő indítástól)."""
 
-        def __init__(self, window):
+        def __init__(self, window, vertical=False):
             super().__init__()
             self.window, self.target, self.name, self.info = window, None, "", {}
-            row = QHBoxLayout(self)
+            row = QVBoxLayout(self) if vertical else QHBoxLayout(self)
             row.setContentsMargins(0, 0, 0, 0)
-            row.addWidget(QLabel("A következő indítástól:"))
+            self.title = QLabel("A következő indítástól:")
+            row.addWidget(self.title)
             self.boxes = {}
             for var in (indicator.OPTISCALER, indicator.VAR):
                 box = QCheckBox(indicator.LABELS[var], enabled=False)
@@ -954,10 +1052,14 @@ def run_gui(screenshot=None):
                 row.addWidget(box)
             self.note = QLabel()
             self.note.setWordWrap(True)
-            row.addWidget(self.note, 1)
+            if vertical:
+                self.note.setStyleSheet("color: palette(placeholder-text)")
+            row.addWidget(self.note, 0 if vertical else 1)
 
         def set_target(self, target, name, info):
             self.target, self.name, self.info = target, name, info
+            self.title.setText(f"<b>{html.escape(name)}</b> – a következő indítástól:"
+                               if name else "A következő indítástól:")
             self.refresh()
 
         def clicked(self, var, on):
@@ -1029,13 +1131,20 @@ def run_gui(screenshot=None):
             box.addWidget(QLabel("Futó játékok"))
             box.addWidget(self.games)
             box.addWidget(refresh)
-            self.flagged_label = QLabel("Bekapcsolt kapcsolók")
+            switches = QGroupBox("Kapcsolók")
+            group = QVBoxLayout(switches)
+            self.running_bar = ToggleBar(self, vertical=True)
+            self.running_bar.title.setWordWrap(True)
+            group.addWidget(self.running_bar)
+            self.flagged_label = QLabel("<b>Bekapcsolt kapcsolók</b> (összes játék)")
             self.flagged = QListWidget()
             self.flagged.setMaximumHeight(130)
             self.flagged.setToolTip("A pipa kivételével a játék következő indításától kikapcsol.")
             self.flagged.itemChanged.connect(self.on_flagged_changed)
-            box.addWidget(self.flagged_label)
-            box.addWidget(self.flagged)
+            group.addWidget(self.flagged_label)
+            group.addWidget(self.flagged)
+            box.addWidget(switches)
+            box.setStretch(1, 1)                       # a játéklista nyúljon, ne a kapcsolók
 
             self.summary = QTextBrowser()
             self.model = QStandardItemModel(0, 6)
@@ -1074,15 +1183,13 @@ def run_gui(screenshot=None):
             bottom.addWidget(save)
             right = QWidget()
             box = QVBoxLayout(right)
-            self.running_bar = ToggleBar(self)
             box.addWidget(self.tabs)
-            box.addWidget(self.running_bar)
             box.addLayout(bottom)
 
             splitter = QSplitter()
             splitter.addWidget(left)
             splitter.addWidget(right)
-            splitter.setSizes([260, 990])
+            splitter.setSizes([310, 940])
             self.pages = QTabWidget()
             self.pages.addTab(splitter, "Futó játékok")
             self.pages.addTab(self.make_installed_page(), "Telepített játékok")
@@ -1103,7 +1210,7 @@ def run_gui(screenshot=None):
             self.lib_proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
             self.lib_table = self.make_table(self.lib_proxy)
             self.lib_table.selectionModel().currentRowChanged.connect(self.show_installed)
-            search = QLineEdit(placeholderText="Szűrés névre, Protonra, verzióra…")
+            search = self.lib_search = QLineEdit(placeholderText="Szűrés névre, Protonra, verzióra…")
             search.setClearButtonEnabled(True)
             search.textChanged.connect(self.lib_proxy.setFilterFixedString)
             self.rescan = QPushButton("Újrakeresés")
@@ -1156,7 +1263,9 @@ def run_gui(screenshot=None):
                        + [title for title, _ in INSTALLED_COLUMNS] + ["Mappa"])
             self.fill(self.lib_model, headers, [
                 [r.game.name, r.game.launcher, r.game.proton, r.fsr4, r.switches["opti"]]
-                + [r.versions(pattern) or "-" for _, pattern in INSTALLED_COLUMNS] + [r.root]
+                + [r.versions(pattern) or ("beépített " + ", ".join(e.split(" (")[0] for e in r.embedded)
+                                           if title == "FSR" and r.embedded else "-")
+                   for title, pattern in INSTALLED_COLUMNS] + [r.root]
                 for r in reports])
             for row, report in enumerate(reports):
                 self.lib_model.item(row, 0).setData(report, Qt.ItemDataRole.UserRole)
@@ -1178,6 +1287,9 @@ def run_gui(screenshot=None):
             partial = "" if report.complete else "<p>⚠ Túl nagy mappa, a keresés részleges.</p>"
             anticheat = (f"<p>⚠ Anti-cheat: {esc(', '.join(report.anticheat))}</p>"
                          if report.anticheat else "")
+            if report.embedded:
+                anticheat += (f"<p>Játékba fordított felskálázó (nem DLL): "
+                              f"{esc(', '.join(report.embedded))}</p>")
             self.lib_detail.setHtml(f"<h3>{esc(report.game.name)}</h3>{partial}{anticheat}"
                                     f"<table cellpadding='3'>{rows}</table>")
             self.installed_bar.set_target(report.target, report.game.name, report.switches)
@@ -1442,16 +1554,24 @@ def run_gui(screenshot=None):
         if not find_games():                      # futó játék nélkül saját magát méri
             window.perf.follow(os.getpid(), "önteszt")
 
+        samples = int(os.environ.get("GAME_INSPECTOR_SHOT_SAMPLES", "8"))
+
         def shoot():
-            if window.installed is None or len(window.perf.plot.samples) < 8:
+            if window.installed is None or len(window.perf.plot.samples) < samples:
                 return
             timer.stop()
+            if samples >= 60:                     # egy percnyi adat: 1 perces nézet
+                window.perf.choice.setCurrentIndex(0)
             for index in range(window.tabs.count()):
                 window.tabs.setCurrentIndex(index)
                 app.processEvents()
                 window.grab().save(f"{screenshot}_{index}.png")
             window.pages.setCurrentIndex(1)
-            window.lib_table.selectRow(0)
+            window.lib_search.setText(os.environ.get("GAME_INSPECTOR_SHOT_FILTER", ""))
+            wanted = os.environ.get("GAME_INSPECTOR_SHOT_ROW", "")
+            rows = [r for r in range(window.lib_proxy.rowCount())
+                    if window.lib_proxy.index(r, 0).data() == wanted]
+            window.lib_table.selectRow(rows[0] if rows else 0)
             app.processEvents()
             window.grab().save(f"{screenshot}_lib.png")
             window.close()
@@ -1484,6 +1604,8 @@ def main():
             for title, pattern in INSTALLED_COLUMNS:
                 if r.versions(pattern):
                     print(f"    {title}: {r.versions(pattern)}")
+            if r.embedded:
+                print(f"    Beépített: {', '.join(r.embedded)}")
         return 0
     if not (args.list or args.pid or args.first):
         return run_gui(args.screenshot)

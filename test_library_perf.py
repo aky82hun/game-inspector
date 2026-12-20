@@ -81,6 +81,52 @@ class SwitchTests(unittest.TestCase):
             self.assertTrue(all(gi.switch_info("", None, [], [])["blocked"].values()))
 
 
+class EmbeddedTests(unittest.TestCase):
+    def test_unity_and_exe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            meta = Path(folder, "G_Data/il2cpp_data/Metadata")
+            meta.mkdir(parents=True)
+            (meta / "global-metadata.dat").write_bytes(b"x FidelityFX.FSR3.Fsr3Upscaler y")
+            Path(folder, "Game.exe").write_bytes(b"\0" * 64 + b"ffxFsr2ContextCreate")
+            Path(folder, "UnityCrashHandler64.exe").write_bytes(b"ffxFsr3")
+            self.assertEqual(gi.embedded_upscalers(folder, min_exe=10),
+                             ["FSR 2 (a játék exe-jében)", "FSR 3 (Unity-port)"])
+            self.assertEqual(gi.embedded_upscalers(folder, min_exe=10**6), ["FSR 3 (Unity-port)"])
+            info = gi.switch_info("", {"launcher": "steam", "id": "1"},
+                                  [gi.Module("nvngx_dlss.dll", "")], [], ["FSR 3 (Unity-port)"])
+            self.assertIn("DLSS", info["hint"])
+
+
+class VerdictTests(unittest.TestCase):
+    def test_optiscaler_and_origins(self):
+        self.assertEqual(gi.module_origin("/p/drive_c/windows/system32/umu/x.dll", "/p", "", ""),
+                         "Proton-letöltés")
+        self.assertEqual(gi.module_origin("/p/drive_c/windows/system32/x.dll", "/p", "", ""), "Prefix")
+        mods = [gi.Module("amd_fidelityfx_upscaler_dx12.dll", "", "4.1.2.4555", gi.UPSCALER,
+                          origin="Proton-letöltés"),
+                gi.Module("amd_fidelityfx_upscaler_dx12.dll", "", "4.0.3.1", gi.UPSCALER, origin="Játék"),
+                gi.Module("OptiScaler.dll", "", "0.9.5.5", gi.OVERLAY, "OptiScaler", "Proton-letöltés")]
+        report = gi.Report(gi.Game(1, "x", "x.exe", ""), modules=mods)
+        gi.build_verdict(report, os.getpid(), {}, True)
+        texts = [t for _, t in report.verdict]
+        self.assertIn("FSR 4.1.2", texts[0])
+        self.assertEqual(sum("OptiScaler aktív" in t for t in texts), 1)
+        report = gi.Report(gi.Game(1, "x", "x.exe", ""), modules=mods[:2])
+        gi.build_verdict(report, os.getpid(), {}, True)
+        self.assertIn("saját FSR-je van betöltve (4.0.3)", report.verdict[0][1])
+
+
+class StubTests(unittest.TestCase):
+    def test_launcher_stub_hidden(self):
+        stub, game, other, early = (gi.Game(i, "x", f"{i}.exe", "") for i in range(4))
+        kept = gi.drop_launcher_stubs([(stub, "/p", False), (game, "/p", True),
+                                       (other, "/q", False),       # egyedül: marad
+                                       (early, "", False)])        # prefix nélkül: marad
+        self.assertEqual(sorted(g.pid for g in kept), [1, 2, 3])
+        # induláskor, amikor még egyik sem tölt be grafikát, mindkettő látszik
+        self.assertEqual(len(gi.drop_launcher_stubs([(stub, "/p", False), (game, "/p", False)])), 2)
+
+
 class PerfTests(unittest.TestCase):
     def test_sample(self):
         sampler = perf.Sampler(os.getpid(), lambda _pid: 2**30)

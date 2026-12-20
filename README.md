@@ -3,6 +3,8 @@
 Linuxos (PySide6) program, amely megmutatja, milyen DLL-eket és felskálázókat (FSR, DLSS, XeSS)
 használ egy Protonnal vagy Wine-nal futó játék.
 
+![Futó játék összegzése: OptiScaler aktív, FSR 4.1.2 elérhető](docs/futo-jatek.png)
+
 ## Mit tud?
 
 - **Futó játékok:** betöltött DLL-ek verzióval és forrással, grafikai API, motor, Proton-verzió,
@@ -23,6 +25,16 @@ használ egy Protonnal vagy Wine-nal futó játék.
   után leállítja a játékot (a nem mentett állás elvész), bezárja a Heroicot vagy a Steamet, beírja
   a beállítást, majd újraindítja a launchert és a játékot. Ha a launcher más játékot is futtat,
   nem csinálja meg.
+
+## Képernyőképek
+
+**Teljesítmény:** GPU- és CPU-terhelés, VRAM, hőmérséklet és fogyasztás játék közben.
+
+![Teljesítménygrafikon](docs/teljesitmeny.png)
+
+**Telepített játékok:** felskálázók, FSR 4-es cserélhetőség és OptiScaler-alkalmasság játékonként.
+
+![Telepített játékok listája](docs/telepitett-jatekok.png)
 
 ## Követelmények
 
