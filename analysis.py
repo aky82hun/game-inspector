@@ -1,0 +1,529 @@
+"""Egy futó játék elemzése: betöltött modulok, felskálázók, motor, API, kapcsolók."""
+
+import contextlib
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+import indicator
+from catalog import (
+    ANTICHEAT, EMBEDDED_MARKERS, ENV_PREFIXES, FRAMEGEN, KNOWN, MODULE_RE, OVERLAY, SECRET, SKIP_EXE,
+    SYSTEM, UPSCALER, is_dll,
+)
+from discovery import Game
+from paths import OPTISCALER_MANIFEST
+from pe import embedded_fsr, pe_info, scan_file
+from proc import cmdline, environ, local_path, mapped_files, read_bytes, read_text
+from system import gpu_names, live_stats, mesa_version
+
+
+@dataclass
+class Module:
+    name: str
+    path: str
+    version: str = ""
+    category: str = ""
+    label: str = ""
+    origin: str = ""
+    description: str = ""
+
+
+@dataclass
+class Report:
+    game: Game
+    verdict: list = field(default_factory=list)    # (szint, szöveg): ok/warn/info
+    sections: list = field(default_factory=list)   # (cím, [(kulcs, érték)])
+    modules: list = field(default_factory=list)
+    env: list = field(default_factory=list)
+    target: dict | None = None      # launcher-bejegyzés a kapcsolókhoz
+    switches: dict = field(default_factory=dict)   # lásd switch_info()
+
+
+def mask_args(args):
+    out, hide_next = [], False
+    for arg in args:
+        key, sep, _ = arg.partition("=")
+        if hide_next and not arg.startswith("-"):
+            out.append("***")
+            hide_next = False
+        elif SECRET.search(key) and arg.startswith(("-", "/")):
+            out.append(key + "=***" if sep else arg)
+            hide_next = not sep
+        else:
+            out.append(arg)
+            hide_next = False
+    return " ".join(out)
+
+
+def module_origin(path, prefix, proton, root):
+    path_l = path.lower()
+    if proton and path.startswith(proton):
+        return "Proton"
+    if prefix and path.startswith(prefix):
+        # Ide a Proton tölti le az OptiScalert és a hozzá tartozó felskálázókat.
+        return "Proton-letöltés" if "/system32/umu/" in path_l else "Prefix"
+    if root and path.startswith(root):
+        return "Játék"
+    if path_l.startswith(("/usr/", "/run/host", "/lib")):
+        return "Rendszer"
+    return "Egyéb"
+
+
+def game_root(exe_path, env):
+    """A játék telepítési gyökere a futtatható fájl valódi útvonalából."""
+    if not exe_path:
+        return ""
+    parts = exe_path.split("/")
+    lower = [p.lower() for p in parts]
+    if "common" in lower and "steamapps" in lower:
+        return "/".join(parts[:lower.index("common") + 2])
+    if "binaries" in lower and lower.index("binaries") >= 4:
+        return "/".join(parts[:lower.index("binaries") - 1])
+    directory = os.path.dirname(exe_path)
+    if os.path.basename(directory).lower() in {"bin", "x64", "win64", "bin64", "retail"}:
+        directory = os.path.dirname(directory)
+    return directory
+
+
+def classify(module, info):
+    for regex, category, label in KNOWN:
+        if regex.match(module.name):
+            module.category, module.label = category, label
+            break
+    # Átnevezett proxy DLL-ek (pl. dxgi.dll = OptiScaler) a verzióadatból látszanak.
+    text = " ".join(info.get(k, "") for k in
+                    ("FileDescription", "ProductName", "OriginalFilename")).lower()
+    for marker, label in (("optiscaler", "OptiScaler"), ("reshade", "ReShade"),
+                          ("special k", "Special K")):
+        if marker in text:
+            module.category, module.label = OVERLAY, label
+    if not module.category:
+        module.category = "Játék" if module.origin == "Játék" else SYSTEM
+
+
+def load_modules(pid, prefix, proton, root):
+    modules = []
+    for path in mapped_files(pid):
+        name = os.path.basename(path)
+        if not MODULE_RE.search(name) or name == "ld.so.cache":
+            continue
+        module = Module(name, path, origin=module_origin(path, prefix, proton, root))
+        info = {}
+        if ".so" in name.lower():
+            match = re.search(r"\.so\.([\d.]+)$", name) or re.search(r"-(\d+\.\d+[\d.]*)", name)
+            module.version = match.group(1).rstrip(".") if match else ""
+        else:
+            info = pe_info(local_path(pid, path))
+            module.version = info.get("version", "")
+            module.description = info.get("FileDescription", "")
+        classify(module, info)
+        modules.append(module)
+    return modules
+
+
+def fsr_version(pid, module):
+    """(verzió, becsült-e) egy AMD FSR DLL-hez."""
+    return fsr_file_version(module.name, local_path(pid, module.path), module.version)
+
+
+def fsr_file_version(name, path, version):
+    name = name.lower()
+    if name == "amdxcffx64.dll":
+        return embedded_fsr(path, 4), True
+    if re.match(r"amd_fidelityfx_(dx12|vk)\.dll", name):
+        return embedded_fsr(path, 3), True
+    return ".".join(version.split(".")[:3]), False
+
+
+def find_upscalers(root, max_dirs=20000):
+    """(a mappában lévő felskálázó DLL-ek, végigért-e a keresés, talált anti-cheat rendszerek)"""
+    found, anticheat = [], set()
+    if not root or root.count("/") < 2:
+        return found, True, []
+    complete = True
+    for visited, (directory, dirs, files) in enumerate(os.walk(root)):
+        if visited >= max_dirs:
+            complete = False
+            break
+        for name in dirs + files:
+            for regex, label in ANTICHEAT:
+                if regex.match(name):
+                    anticheat.add(label)
+        for name in files:
+            if not name.lower().endswith(".dll"):
+                continue
+            for regex, category, label in KNOWN:
+                if regex.match(name):
+                    if category in (UPSCALER, FRAMEGEN):
+                        path = os.path.join(directory, name)
+                        found.append(Module(name, path, pe_info(path).get("version", ""),
+                                            category, label, "Játék"))
+                    break
+    found.sort(key=lambda m: (m.category, m.name.lower(), m.path))
+    return found, complete, sorted(anticheat)
+
+
+def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
+    """A játékba fordított FSR 2/3 (DLL nélkül): ["FSR 3 (Unity-port)", ...].
+    Csak a valószínű fájlokat olvassa: Unity metaadat és felügyelt DLL-ek, nagy exe-k."""
+    if not root or root.count("/") < 2:
+        return []
+    found = set()
+    base = root.rstrip("/").count("/")
+    for directory, dirs, files in os.walk(root):
+        if directory.count("/") - base >= max_depth:
+            dirs[:] = []
+        unity = directory.endswith(("il2cpp_data/Metadata", "_Data/Managed"))
+        for name in files:
+            path = os.path.join(directory, name)
+            lower = name.lower()
+            if unity and (lower in ("global-metadata.dat", "assembly-csharp.dll")
+                          or re.search(r"fsr|fidelity|upscal", lower)):
+                kind = "Unity-port"
+            elif lower.endswith(".exe") and not SKIP_EXE.search(lower):
+                try:
+                    if os.path.getsize(path) < min_exe:
+                        continue
+                except OSError:
+                    continue
+                kind = "a játék exe-jében"
+            else:
+                continue
+            for hit in scan_file(path, EMBEDDED_MARKERS):
+                version = "3" if b"3" in hit else "2"
+                found.add(f"FSR {version} ({kind})")
+    return sorted(found)
+
+
+@lru_cache(maxsize=32)
+def proton_features(proton_dir):
+    """Mely kapcsolókat ismeri ez a Proton (a szkriptjéből)."""
+    script = read_bytes(os.path.join(proton_dir, "proton")) if proton_dir else b""
+    return frozenset(var for var in indicator.LABELS if var.encode() in script)
+
+
+@lru_cache(maxsize=1)
+def optiscaler_version():
+    """A Proton által legutóbb letöltött OptiScaler-lista legújabb verziója."""
+    try:
+        items = json.loads(OPTISCALER_MANIFEST.read_text(encoding="utf-8")).get("optiscaler", [])
+        return [i["version"] for i in items if not i.get("is_dev_file")][-1]
+    except (OSError, ValueError, KeyError, IndexError, AttributeError):
+        return ""
+
+
+def switch_info(proton_dir, target, modules, anticheat, embedded=()):
+    """A kapcsolók állapota egy játékhoz:
+    blocked: {változó: miért nem kapcsolható vagy None}, opti: rövid értékelés,
+    warning: megerősítést kérő figyelmeztetés, hint: tájékoztatás."""
+    supported = proton_features(proton_dir)
+    blocked = {}
+    for var in indicator.LABELS:
+        if not target:
+            blocked[var] = "nem azonosítható a játék Steam- vagy Heroic-bejegyzése."
+        elif var not in supported:
+            blocked[var] = "a beállított Proton nem ismeri (Proton-CachyOS vagy GE-Proton kell)."
+        else:
+            blocked[var] = None
+    names = {m.name.lower() for m in modules}
+    inputs = [kind for kind in ("DLSS", "XeSS", "FSR 3.1+", "FSR 2/3")
+              if any(is_dll(kind, n) for n in names)]
+    warning = hint = ""
+    if anticheat:
+        warning = (f"A játékban anti-cheat van ({', '.join(anticheat)}). Az OptiScaler a játékba "
+                   "töltődik, ezért online módban kitiltást okozhat. Csak offline használd.")
+    if not inputs and embedded:
+        hint = (f"Csak a játékba fordított {', '.join(embedded)} van; ezt az OptiScaler "
+                "valószínűleg nem tudja lecserélni.")
+    elif not inputs:
+        hint = ("Nem látszik DLSS, XeSS vagy FSR DLL. Az OptiScaler csak akkor ér valamit, ha a "
+                "játék menüjében van ilyen felskálázó (pl. beépített FSR 2/3).")
+    elif embedded and not any(i.startswith("FSR") for i in inputs):
+        hint = (f"A menüben látható FSR a játékba fordított {', '.join(embedded)}; az OptiScalert "
+                f"a(z) {' vagy '.join(inputs)} opcióval használd, az FSR-t ez váltja ki.")
+    if blocked[indicator.OPTISCALER] and target:
+        opti = "Proton nem támogatja"
+    elif anticheat:
+        opti = "Anti-cheat!"
+    elif inputs:
+        opti = f"Kipróbálható ({', '.join(inputs)})"
+    elif embedded:
+        opti = "Valószínűleg nem (beépített FSR)"
+    else:
+        opti = "Nincs látható bemenet"
+    return {"blocked": blocked, "opti": opti, "warning": warning, "hint": hint}
+
+
+def graphics_api(names, proton_dir):
+    def layer(folder, title):
+        for base in ("files/lib/wine", "files/lib64/wine", "dist/lib64/wine"):
+            text = read_text(Path(proton_dir) / base / folder / "version") if proton_dir else ""
+            if text:
+                match = re.search(r"\(([^)]+)\)", text)
+                return f"{title} {match.group(1) if match else text.split()[-1]}"
+        return title
+    if "d3d12core.dll" in names or "d3d12.dll" in names:
+        return f"Direct3D 12 → Vulkan ({layer('vkd3d-proton', 'VKD3D-Proton')})"
+    for dll, title in (("d3d11.dll", "Direct3D 11"), ("d3d10core.dll", "Direct3D 10"),
+                       ("d3d9.dll", "Direct3D 9"), ("d3d8.dll", "Direct3D 8")):
+        if dll in names:
+            return f"{title} → Vulkan ({layer('dxvk', 'DXVK')}, ha nincs WineD3D kényszerítve)"
+    if any(n.startswith("libvulkan_") for n in names):
+        return "Vulkan (közvetlenül)"
+    if "opengl32.dll" in names or any(n.startswith("libgl") for n in names):
+        return "OpenGL"
+    return "Nem állapítható meg"
+
+
+def detect_engine(names, exe_local, exe_path):
+    if "unityplayer.dll" in names or "unityplayer.so" in names:
+        return "Unity"
+    if re.search(r"/Binaries/(Win64|WinGDK|Linux)/", exe_path, re.I):
+        pattern = rb"\+(?:\0)?\+(?:\0)?U(?:\0)?E(?:\0)?[45](?:\0)?\+[\x20-\x7e\0]{8,60}"
+        for hit in scan_file(exe_local, pattern):
+            match = re.search(r"Release-([\d.]+)", hit.replace(b"\0", b"").decode("ascii", "ignore"))
+            if match:
+                return f"Unreal Engine {match.group(1)}"
+        return "Unreal Engine (a mappaszerkezet alapján)"
+    for dll, title in (("engine2.dll", "Source 2"), ("libengine2.so", "Source 2"),
+                       ("engine.dll", "Source (valószínűleg)"), ("cryrendernative.dll", "CryEngine")):
+        if dll in names:
+            return title
+    return "Ismeretlen"
+
+
+def game_settings(prefix):
+    """Unreal GameUserSettings.ini: a legfrissebben módosított a prefixben."""
+    base = Path(prefix) / "drive_c/users" if prefix else None
+    if not base or not base.is_dir():
+        return []
+    files = []
+    for path in base.glob("*/AppData/Local/**/GameUserSettings.ini"):
+        with contextlib.suppress(OSError):
+            files.append((path.stat().st_mtime, path))
+    if not files:
+        return []
+    path = max(files)[1]
+    values = {}
+    for line in read_text(path).splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    rows = []
+    if "ResolutionSizeX" in values:
+        rows.append(("Felbontás", f"{values['ResolutionSizeX']}×{values.get('ResolutionSizeY', '?')}"))
+    scale = values.get("sg.ResolutionQuality")
+    if scale:
+        rows.append(("Render skála", "0 (automatikus / a felskálázó dönti el)"
+                     if float_or(scale, -1) == 0 else f"{scale}%"))
+    modes = {"0": "Teljes képernyő", "1": "Keret nélküli ablak", "2": "Ablakos"}
+    for key, label in (("FullscreenMode", "Képernyőmód"), ("bUseVSync", "VSync"),
+                       ("FrameRateLimit", "FPS limit"), ("bUseHDRDisplayOutput", "HDR"),
+                       ("bUseDynamicResolution", "Dinamikus felbontás")):
+        if key in values:
+            value = values[key]
+            if key == "FullscreenMode":
+                value = modes.get(value, value)
+            elif key == "FrameRateLimit":
+                number = float_or(value, 0)
+                value = f"{number:g}" if number else "nincs"
+            else:
+                value = {"true": "Be", "false": "Ki"}.get(value.lower(), value)
+            rows.append((label, value))
+    for key, value in values.items():
+        if re.search(r"fsr|dlss|xess|upscal|superres|framegen", key, re.I):
+            rows.append((key, value))
+    rows.append(("Forrás", str(path)))
+    return rows
+
+
+def float_or(text, default):
+    try:
+        return float(text)
+    except ValueError:
+        return default
+
+
+def build_verdict(report, pid, env, fsr4_gpu):
+    out, mods = report.verdict, report.modules
+    upscalers = [m for m in mods if m.category == UPSCALER]
+    driver = next((m for m in upscalers if m.name.lower() == "amdxcffx64.dll"), None)
+    fsr = [m for m in upscalers if is_dll("FSR", m.name)]
+    own = [m for m in fsr if m.origin == "Játék"]
+    optiscaler = next((m for m in mods if m.label == "OptiScaler"), None)
+    requested = (env.get("PROTON_FSR4_UPGRADE", "0") not in ("", "0")
+                 or "fsr4" in env.get("WINE_UPSCALER_REPLACE", ""))
+
+    own_text = ", ".join(sorted({fsr_version(pid, m)[0] or "?" for m in own}))
+    if optiscaler:
+        upscaler = [fsr_version(pid, m)[0] for m in fsr if m.name.lower().startswith(
+            "amd_fidelityfx_upscaler") and fsr_version(pid, m)[0]]
+        best = max(upscaler, key=lambda v: tuple(map(int, v.split("."))), default="")
+        text = f"OptiScaler aktív ({optiscaler.version or '?'})."
+        if best:
+            text += (f" Elérhető felskálázó: FSR {best}, amit a Proton tett mellé. "
+                     "A modellt az OptiScaler menüjében (Insert) választhatod ki.")
+        out.append(("ok", text))
+        if driver:
+            out.append(("info", f"Az FSR {fsr_version(pid, driver)[0] or '4.x'} driver DLL is be van "
+                                "töltve (a Proton FSR 4 upgrade-je)."))
+    elif driver:
+        version = fsr_version(pid, driver)[0] or "ismeretlen 4.x"
+        if own:
+            out.append(("ok", f"FSR upgrade betöltve: a játék saját FSR-je {own_text}, "
+                              f"mellé be van töltve az FSR {version} driver DLL."))
+        else:
+            out.append(("info", f"Az FSR {version} driver DLL be van töltve, "
+                                "de a játék saját FSR DLL-je nem látszik."))
+        if not fsr4_gpu:
+            out.append(("warn", "A GPU nem látszik RDNA 4-esnek, az FSR 4 nem biztos, hogy fut rajta."))
+    elif own:
+        out.append(("info", f"A játék saját FSR-je van betöltve ({own_text}), FSR 4 driver-csere nincs."))
+        if requested:
+            out.append(("warn", "Az FSR 4 upgrade kérve van a Protontól, de a DLL nincs betöltve. "
+                                "Lehet, hogy az FSR nincs kiválasztva a játékban, vagy 3.1-nél régebbi."))
+    elif requested:
+        out.append(("warn", "Az FSR 4 upgrade be van állítva, de FSR DLL nincs betöltve."))
+
+    for title in ("DLSS", "XeSS"):
+        module = next((m for m in upscalers if is_dll(title, m.name)), None)
+        if module:
+            out.append(("info", f"{title} {module.version or '?'} is be van töltve."))
+    for module in mods:
+        if module.label in ("ReShade", "Special K") or (module.label == "OptiScaler"
+                                                         and module is not optiscaler):
+            out.append(("info", f"{module.label} aktív ({module.name} {module.version})."))
+    if any(m.category == FRAMEGEN for m in mods):
+        out.append(("info", "Frame generation DLL be van töltve; hogy be is van-e kapcsolva, "
+                            "az innen nem látszik."))
+    if upscalers:
+        out.append(("info", "A betöltött DLL azt mutatja, mi érhető el. Hogy épp melyik felskálázó "
+                            "aktív, azt a játék menüje vagy FSR 4-nél a PROTON_FSR4_INDICATOR=1 "
+                            "vízjele mutatja meg."))
+    else:
+        out.append(("info", "Nincs ismert felskálázó DLL betöltve. A játékba fordított FSR 1/2, TSR "
+                            "vagy TAAU DLL-ből nem látszik."))
+
+
+def analyze(game):
+    pid = game.pid
+    env = environ(pid)
+    if not mapped_files(pid):
+        raise RuntimeError("A folyamat már nem fut, vagy nem olvasható.")
+    prefix = env.get("STEAM_COMPAT_DATA_PATH", "")
+    if prefix and os.path.isdir(os.path.join(prefix, "pfx")):
+        prefix = os.path.join(prefix, "pfx")
+    prefix = prefix or env.get("WINEPREFIX", "")
+    # A pfx lehet szimbolikus link (umu), a memóriatérkép viszont valódi útvonalat mutat.
+    prefix = os.path.realpath(prefix) if prefix else ""
+    tools = env.get("PROTONPATH") or env.get("STEAM_COMPAT_TOOL_PATHS", "").split(":")[0]
+    proton = tools.rstrip("/") if tools and os.path.isfile(os.path.join(tools, "proton")) else ""
+
+    # A futtatható fájl valódi (Linuxos) helye a memóriatérképből.
+    base = re.split(r"[\\/]", game.exe)[-1].lower()
+    exe_path = next((p for p in mapped_files(pid) if os.path.basename(p).lower() == base), "")
+    root = game_root(exe_path, env)
+    modules = load_modules(pid, prefix, proton, root)
+    names = {m.name.lower() for m in modules}
+    report = Report(game, modules=modules)
+
+    gpus = gpu_names()
+    build_verdict(report, pid, env, any(re.search(r"Navi 4\d", g) for g in gpus))
+
+    rows = [("Típus", game.kind), ("PID", str(pid)),
+            ("Motor", detect_engine(names, local_path(pid, exe_path), exe_path)),
+            ("Grafikai API", graphics_api(names, proton))]
+    if proton:
+        version = read_text(os.path.join(proton, "version")).split()
+        rows.append(("Proton", f"{os.path.basename(proton)} ({version[-1] if version else '?'})"))
+    launcher = ("Heroic" if any(k.startswith("HEROIC") for k in env) or "/Heroic/" in prefix
+                else "Lutris" if any(k.startswith("LUTRIS") for k in env)
+                else "Steam" if env.get("SteamAppId", "").isdigit() and env["SteamAppId"] != "0"
+                else "")
+    if launcher:
+        rows.append(("Indító", launcher))
+    display = ("Wayland" if "winewayland.drv" in names or "winewayland.so" in names
+               else "X11 / XWayland" if "winex11.drv" in names or "winex11.so" in names else "")
+    if display:
+        rows.append(("Megjelenítés", display))
+    rows += [("Futtatható fájl", exe_path or game.exe), ("Prefix", prefix or "-"),
+             ("Parancssor", mask_args(cmdline(pid)))]
+    report.sections.append(("Játék", rows))
+
+    rows = []
+    for module in modules:
+        if module.category in (UPSCALER, FRAMEGEN):
+            text = f"{module.label}, fájlverzió {module.version or '?'}"
+            if re.match(r"amd|ffx", module.name, re.I) and "loader" not in module.name.lower():
+                version, guess = fsr_version(pid, module)
+                if version:
+                    text += f" → FSR {version}" + (" (a DLL-ből kiolvasva)" if guess else "")
+            rows.append((module.name, f"{text} [{module.origin}]"))
+    report.sections.append(("Betöltött felskálázók", rows or [("-", "nincs")]))
+    found, _complete, anticheat = find_upscalers(root)
+    unused = sorted({(m.name, f"{m.label}, {m.version or '?'}") for m in found
+                     if m.name.lower() not in names})
+    if unused:
+        report.sections.append(("A játék mappájában van, de nincs betöltve", unused))
+
+    rows = [(m.label, f"{m.name} {m.version}".strip()) for m in modules
+            if m.category in (OVERLAY, "Anti-cheat", "Platform", "Hang", "Fizika",
+                              "Videó", "Diagnosztika", "Késleltetés")]
+    unique = {}
+    for label, text in rows:
+        unique.setdefault(label, []).append(text)
+    if unique:
+        report.sections.append(("Egyéb komponensek", [
+            (label, items[0] + (f"  (+{len(items) - 1} további)" if len(items) > 1 else ""))
+            for label, items in unique.items()]))
+
+    settings = game_settings(prefix)
+    if settings:
+        report.sections.append(("Mentett beállítások (kilépésig elavult lehet)", settings))
+    system = [("GPU", g) for g in gpus]
+    if mesa_version():
+        system.append(("Mesa", mesa_version()))
+    system.append(("Kernel", os.uname().release))
+    report.sections.append(("Rendszer", system))
+
+    embedded = embedded_upscalers(root)
+    if embedded:
+        if any(m.label == "OptiScaler" for m in modules):
+            note = ("Az OptiScaler ezt nem cseréli; a játék menüjében a DLSS vagy XeSS opciót "
+                    "választva viszont azt az OptiScaler FSR-re cseréli.")
+        else:
+            note = "Ez nem külön DLL, ezért a Proton nem tudja FSR 4-re cserélni."
+        report.verdict.insert(0, ("info", f"A játékba fordított felskálázó: {', '.join(embedded)}. "
+                                          + note))
+        report.verdict[:] = [v for v in report.verdict
+                             if not v[1].startswith(("Az FSR 4 upgrade be van állítva, de FSR DLL",
+                                                     "Nincs ismert felskálázó DLL"))]
+    if anticheat:
+        report.verdict.append(("warn", f"Anti-cheat a játék mappájában: {', '.join(anticheat)}."))
+    report.target = indicator.find_target(env, exe_path) if proton else None
+    report.switches = switch_info(proton, report.target,
+                                  [m for m in modules if m.category in (UPSCALER, FRAMEGEN)] + found,
+                                  anticheat, embedded)
+    report.env = sorted((k, "***" if SECRET.search(k) else v) for k, v in env.items()
+                        if k.startswith(ENV_PREFIXES))
+    return report
+
+
+def report_text(report, all_modules=False):
+    lines = [report.game.name, "=" * len(report.game.name), ""]
+    marks = {"ok": "[OK]", "warn": "[!]", "info": "[i]"}
+    lines += [f"{marks[level]} {text}" for level, text in report.verdict]
+    live = live_stats(report.game.pid)
+    for title, rows in report.sections + ([("Pillanatnyi állapot", live)] if live else []):
+        lines += ["", title, "-" * len(title)]
+        lines += [f"{key}: {value}" for key, value in rows]
+    modules = [m for m in report.modules if all_modules or m.category != SYSTEM]
+    title = f"Modulok ({len(modules)} / {len(report.modules)})"
+    lines += ["", title, "-" * len(title)]
+    lines += [f"{m.name}  {m.version or '-'}  [{m.category}; {m.origin}]" for m in modules]
+    lines += ["", "Környezeti változók", "-------------------"]
+    lines += [f"{k}={v}" for k, v in report.env]
+    return "\n".join(lines) + "\n"

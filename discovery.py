@@ -1,0 +1,106 @@
+"""Futó játékok keresése a /proc alapján (csak olvas)."""
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import indicator
+from catalog import GRAPHICS_DLL, IGNORED_EXE, WIN_EXE
+from proc import environ, iter_processes, mapped_files, read_text
+
+
+@dataclass
+class Game:
+    pid: int
+    name: str
+    exe: str        # ahogy a folyamat látja
+    kind: str       # "Proton/Wine" vagy "Natív"
+
+
+def steam_name(env):
+    appid = env.get("SteamAppId") or env.get("SteamGameId") or ""
+    install = env.get("STEAM_COMPAT_INSTALL_PATH", "")
+    if appid.isdigit() and appid != "0" and "/steamapps/common/" in install:
+        acf = Path(install.split("/common/")[0]) / f"appmanifest_{appid}.acf"
+        match = re.search(r'"name"\s+"([^"]+)"', read_text(acf))
+        if match:
+            return match.group(1)
+    return ""
+
+
+def name_from_path(exe):
+    parts = [p for p in re.split(r"[\\/]", exe) if p]
+    lower = [p.lower() for p in parts]
+    if "common" in lower[:-2]:
+        return parts[lower.index("common") + 1]
+    if "binaries" in lower:                      # Unreal: <gyökér>/<projekt>/Binaries/Win64
+        i = lower.index("binaries")
+        if i >= 2:
+            return parts[i - 2]
+    generic = {"bin", "x64", "win64", "game", "binaries", "retail", "bin64"}
+    for part in reversed(parts[:-1]):
+        if part.lower() not in generic and not part.endswith(":"):
+            return part
+    return parts[-1] if parts else exe
+
+
+def drop_launcher_stubs(candidates):
+    """Ha egy prefixben több Windows-folyamat fut (pl. Unreal indító + a valódi játék),
+    csak a grafikát betöltőket tartja meg. candidates: [(Game, prefix, betölt-e grafikát)]"""
+    by_prefix = {}
+    for game, prefix, graphics in candidates:
+        by_prefix.setdefault(prefix, []).append((game, graphics))
+    kept = []
+    for prefix, items in by_prefix.items():
+        drawing = [game for game, graphics in items if graphics]
+        kept += drawing if prefix and drawing else [game for game, _ in items]
+    return kept
+
+
+def find_games():
+    games, windows = [], []
+    for pid, _comm, raw in iter_processes():
+        args = [a.decode("utf-8", "replace") for a in raw if a]
+        if not args:
+            continue
+        if WIN_EXE.match(args[0]):
+            base = re.split(r"[\\/]", args[0])[-1]
+            if IGNORED_EXE.search(base) or re.match(r"^c:[\\/]windows[\\/]", args[0], re.I):
+                continue
+            # Az umu/proton indítók parancssora Linux-útvonallal kezdődik, ide nem jutnak.
+            env = environ(pid)
+            name = steam_name(env) or name_from_path(args[0])
+            prefix = os.path.realpath(env.get("STEAM_COMPAT_DATA_PATH") or env.get("WINEPREFIX") or "/")
+            graphics = any(GRAPHICS_DLL.search(p) for p in mapped_files(pid))
+            windows.append((Game(pid, name, args[0], "Proton/Wine"), prefix if prefix != "/" else "",
+                            graphics))
+            continue
+        env = environ(pid)
+        appid = env.get("SteamAppId", "0")
+        if appid in ("", "0") and "HEROIC_APP_NAME" not in env:
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if re.match(r"^(/run/host)?/(usr|bin|lib)", exe) or re.search(
+                r"pressure-vessel|compatibilitytools|/Proton|ubuntu12_|steamrt|/heroic", exe):
+            continue
+        if any(re.search(r"/lib(vulkan|GL|GLX|EGL)\.so", p) for p in mapped_files(pid)):
+            games.append(Game(pid, steam_name(env) or name_from_path(exe), exe, "Natív"))
+    games += drop_launcher_stubs(windows)
+    return sorted(games, key=lambda g: (g.name.lower(), g.pid))
+
+
+def running_targets():
+    """A futó játékok a launcher-bejegyzésükkel: [(Game, target vagy None, prefix)]"""
+    out = []
+    for game in find_games():
+        env = environ(game.pid)
+        base = re.split(r"[\\/]", game.exe)[-1].lower()
+        exe_path = next((p for p in mapped_files(game.pid)
+                         if os.path.basename(p).lower() == base), "")
+        prefix = env.get("STEAM_COMPAT_DATA_PATH") or env.get("WINEPREFIX") or ""
+        out.append((game, indicator.find_target(env, exe_path), prefix))
+    return out

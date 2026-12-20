@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import discovery
 import game_inspector as gi
 import indicator
 
@@ -65,7 +66,7 @@ class TickTest(unittest.TestCase):
             return wrapper
 
         recording, result = False, {}
-        real_find = gi.find_games
+        real_find = discovery.find_games
 
         def body(window, app):
             nonlocal recording
@@ -97,7 +98,7 @@ class TickTest(unittest.TestCase):
              mock.patch.object(io, "open", wrap(io.open)), \
              mock.patch.object(os, "scandir", wrap(os.scandir)), \
              mock.patch.object(os, "listdir", wrap(os.listdir)), \
-             mock.patch.object(gi, "find_games", lambda: (real_find(), [])[1]), \
+             mock.patch.object(discovery, "find_games", lambda: (real_find(), [])[1]), \
              mock.patch.object(QApplication, "exec", run):
             gi.run_gui()
 
