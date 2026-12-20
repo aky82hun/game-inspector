@@ -41,6 +41,31 @@ def run_gui(screenshot=None):
     return gui.run_gui(screenshot)
 
 
+def print_installed(as_json):
+    reports = scan_installed()
+    if as_json:
+        print(json.dumps([asdict(r) for r in reports], ensure_ascii=False, indent=2))
+        return
+    for r in reports:
+        print(f"{r.game.name}  [{r.game.launcher}; {r.game.proton}]  FSR 4 csere: {r.fsr4}"
+              f"  OptiScaler: {r.switches['opti']}")
+        for title, pattern in INSTALLED_COLUMNS:
+            if r.versions(pattern):
+                print(f"    {title}: {r.versions(pattern)}")
+        if r.embedded:
+            print(f"    Beépített: {', '.join(r.embedded)}")
+
+
+def pick_game(games, pid, first):
+    """A kért játék; --pid esetén fel nem ismert folyamat is (kézzel megadva)."""
+    game = next((g for g in games if first or g.pid == pid), None)
+    if not game and pid:
+        line = cmdline(pid)
+        if line:
+            game = Game(pid, name_from_path(line[0]), line[0], "Ismeretlen")
+    return game
+
+
 def main():
     parser = argparse.ArgumentParser(description="Futó játékok betöltött DLL-jei és beállításai")
     parser.add_argument("--list", action="store_true", help="futó játékok listája")
@@ -54,18 +79,7 @@ def main():
     args = parser.parse_args()
 
     if args.installed:
-        reports = scan_installed()
-        if args.json:
-            print(json.dumps([asdict(r) for r in reports], ensure_ascii=False, indent=2))
-            return 0
-        for r in reports:
-            print(f"{r.game.name}  [{r.game.launcher}; {r.game.proton}]  FSR 4 csere: {r.fsr4}"
-                  f"  OptiScaler: {r.switches['opti']}")
-            for title, pattern in INSTALLED_COLUMNS:
-                if r.versions(pattern):
-                    print(f"    {title}: {r.versions(pattern)}")
-            if r.embedded:
-                print(f"    Beépített: {', '.join(r.embedded)}")
+        print_installed(args.json)
         return 0
     if not (args.list or args.pid or args.first):
         return run_gui(args.screenshot)
@@ -74,11 +88,7 @@ def main():
         for game in games:
             print(f"{game.pid}\t{game.kind}\t{game.name}\t{game.exe}")
         return 0 if games else 1
-    game = next((g for g in games if args.first or g.pid == args.pid), None)
-    if not game and args.pid:                     # kézzel megadott, fel nem ismert folyamat
-        line = cmdline(args.pid)
-        if line:
-            game = Game(args.pid, name_from_path(line[0]), line[0], "Ismeretlen")
+    game = pick_game(games, args.pid, args.first)
     if not game:
         print("Nincs ilyen futó játék.", file=sys.stderr)
         return 1

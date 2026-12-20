@@ -5,7 +5,7 @@ import os
 import re
 import threading
 import time
-from collections import deque
+from collections import deque, namedtuple
 from pathlib import Path
 
 DRM = Path("/sys/class/drm")
@@ -135,6 +135,11 @@ def nice_max(value):
     return next(step * power for step in (1, 2, 4, 5, 8, 10) if step * power >= value)
 
 
+# Egy rajzolás közös adatai: látható minták, az utolsó időpont, az egérrel kijelölt minta,
+# a szöveg színe és a sormagasság.
+View = namedtuple("View", "visible end picked text line")
+
+
 def make_widget(vram, interval=1.0):
     """A Teljesítmény fül (a PySide6 csak a GUI-hoz kell, ezért itt töltődik be)."""
     from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -181,7 +186,7 @@ def make_widget(vram, interval=1.0):
                     picked = min(visible, key=lambda s: abs(s["time"] - moment))
             for index, chart in enumerate(charts):
                 area = QRectF(self.LEFT, index * height + line + 8, width, height - line - 18)
-                self.draw(painter, area, chart, visible, end, picked, text, line)
+                self.draw(painter, area, chart, View(visible, end, picked, text, line))
             painter.setPen(text)
             y = self.height() - line
             left = f"-{self.window // 60} perc"
@@ -189,7 +194,8 @@ def make_widget(vram, interval=1.0):
             label = time.strftime("%H:%M:%S", time.localtime((picked or visible[-1])["time"]))
             painter.drawText(QRectF(self.LEFT, y, width, line), Qt.AlignmentFlag.AlignRight, label)
 
-        def draw(self, painter, area, chart, visible, end, picked, text, line):
+        def draw(self, painter, area, chart, view):
+            visible, end, picked, text, line = view
             title, unit, top, series = chart
             values = [s[k] for s in visible for k, _ in series if k in s]
             top = top or nice_max(max(values))

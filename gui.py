@@ -193,6 +193,24 @@ class Window(QMainWindow):
                              (self.restart_progress, lambda text: self.statusBar().showMessage(text))):
             signal.connect(slot)
 
+        splitter = QSplitter()
+        splitter.addWidget(self.make_game_list())
+        splitter.addWidget(self.make_report_view())
+        splitter.setSizes([310, 940])
+        self.pages = QTabWidget()
+        self.pages.addTab(splitter, "Futó játékok")
+        self.pages.addTab(self.make_installed_page(), "Telepített játékok")
+        self.pages.currentChanged.connect(
+            lambda index: index == 1 and self.installed is None and self.scan())
+        self.setCentralWidget(self.pages)
+
+        self.timer = QTimer(self, interval=3000)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start()
+        self.tick()
+
+    def make_game_list(self):
+        """Bal oldal: a futó játékok és a kapcsolók."""
         self.games = QListWidget()
         self.games.currentItemChanged.connect(lambda *_: self.start_analysis())
         refresh = QPushButton("Újraelemzés")
@@ -216,7 +234,10 @@ class Window(QMainWindow):
         group.addWidget(self.flagged)
         box.addWidget(switches)
         box.setStretch(1, 1)                       # a játéklista nyúljon, ne a kapcsolók
+        return left
 
+    def make_report_view(self):
+        """Jobb oldal: az elemzés lapjai és az élő adatok."""
         self.summary = QTextBrowser()
         self.model = QStandardItemModel(0, 6)
         self.proxy = ModuleFilter()
@@ -256,22 +277,7 @@ class Window(QMainWindow):
         box = QVBoxLayout(right)
         box.addWidget(self.tabs)
         box.addLayout(bottom)
-
-        splitter = QSplitter()
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setSizes([310, 940])
-        self.pages = QTabWidget()
-        self.pages.addTab(splitter, "Futó játékok")
-        self.pages.addTab(self.make_installed_page(), "Telepített játékok")
-        self.pages.currentChanged.connect(
-            lambda index: index == 1 and self.installed is None and self.scan())
-        self.setCentralWidget(self.pages)
-
-        self.timer = QTimer(self, interval=3000)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start()
-        self.tick()
+        return right
 
     def make_installed_page(self):
         self.lib_model = QStandardItemModel(0, 0)
