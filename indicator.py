@@ -1,0 +1,319 @@
+"""FSR 4 jelző (PROTON_FSR4_INDICATOR=1) ki/be kapcsolása játékonként.
+
+A Heroic és a Steam is memóriában tartja a beállításait, és kilépéskor vagy
+módosításkor felülírja a fájlt. Ezért a kérés előbb egy saját állapotfájlba kerül,
+a launcher konfigjába pedig csak akkor, amikor a launcher nem fut.
+"""
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+VAR = "PROTON_FSR4_INDICATOR"
+HOME = Path.home()
+HEROIC = HOME / ".config/heroic"
+STEAM = HOME / ".local/share/Steam"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "game-inspector"
+
+
+class IndicatorError(Exception):
+    pass
+
+
+def _load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write(path, text, backup=True):
+    """Atomi írás; előtte mentés az állapotmappába (fájlonként az utolsó 10 marad)."""
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if backup and path.exists():
+        folder = STATE_DIR / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        os.chmod(folder, 0o700)
+        shutil.copy2(path, folder / f"{path.name}.{time.time_ns()}")
+        for old in sorted(folder.glob(path.name + ".*"))[:-10]:
+            old.unlink()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+# --------------------------------------------------------------------------
+# Launcherek
+# --------------------------------------------------------------------------
+def launcher_running(launcher):
+    uid = os.getuid()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            args = Path(entry.path, "cmdline").read_bytes().split(b"\0")
+            comm = Path(entry.path, "comm").read_text().strip()
+        except OSError:
+            continue
+        if launcher == "steam" and comm in ("steam", "steam.sh"):
+            return True
+        if launcher == "heroic" and (comm == "heroic" or any(
+                re.search(rb"heroic[^/]*/(resources/)?app\.asar$", a) for a in args[:3])):
+            return True
+    return False
+
+
+def _same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def find_target(env, exe_path):
+    """{'launcher', 'id'} a futó játékhoz, vagy None, ha nem azonosítható egyértelműen."""
+    appid, install = env.get("SteamAppId", ""), env.get("STEAM_COMPAT_INSTALL_PATH", "")
+    if appid.isdigit() and appid != "0" and "/steamapps/" in install:
+        return {"launcher": "steam", "id": appid}
+
+    sideload = _load_json(HEROIC / "sideload_apps/library.json", {}) or {}
+    for game in sideload.get("games", []):
+        if exe_path and _same_file((game.get("install") or {}).get("executable") or "", exe_path):
+            return {"launcher": "heroic", "id": game["app_name"]}
+    installed = [(g.get("appName"), g.get("install_path")) for g in
+                 (_load_json(HEROIC / "gog_store/installed.json", {}) or {}).get("installed", [])]
+    epic = _load_json(HEROIC / "legendaryConfig/legendary/installed.json", {}) or {}
+    installed += [(app, g.get("install_path")) for app, g in epic.items() if isinstance(g, dict)]
+    for app, folder in installed:
+        if app and folder and exe_path and any(
+                _same_file(folder, parent) for parent in Path(exe_path).parents):
+            return {"launcher": "heroic", "id": app}
+
+    # Végső esetben a prefix alapján, de csak ha pontosan egy játéké.
+    prefix = env.get("STEAM_COMPAT_DATA_PATH", "")
+    matches = []
+    for path in (HEROIC / "GamesConfig").glob("*.json") if prefix else ():
+        data = _load_json(path, {})
+        config = data.get(path.stem) if isinstance(data, dict) else None
+        if isinstance(config, dict) and _same_file(config.get("winePrefix") or "", prefix):
+            matches.append(path.stem)
+    return {"launcher": "heroic", "id": matches[0]} if len(matches) == 1 else None
+
+
+# --- Heroic ---------------------------------------------------------------
+def _heroic_path(app):
+    return HEROIC / "GamesConfig" / f"{app}.json"
+
+
+def _heroic_read(app):
+    data = _load_json(_heroic_path(app))
+    if not isinstance(data, dict) or not isinstance(data.get(app), dict):
+        raise IndicatorError(f"A játék Heroic-beállítása nem olvasható: {_heroic_path(app)}")
+    return data
+
+
+def _heroic_get(app):
+    """A játék saját környezeti listája; None = a globálist örökli."""
+    return _heroic_read(app)[app].get("enviromentOptions")      # a Heroic írja így
+
+
+def _heroic_set(app, value):
+    data = _heroic_read(app)
+    if value is None:
+        data[app].pop("enviromentOptions", None)
+    else:
+        data[app]["enviromentOptions"] = value
+    _write(_heroic_path(app), json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _heroic_with(value, enabled):
+    if value is None:
+        if not enabled:
+            return None
+        # A saját lista lecseréli a globálist, ezért az örökölt változókat át kell venni.
+        config = _load_json(HEROIC / "config.json")
+        if not isinstance(config, dict):
+            raise IndicatorError("A Heroic globális beállítása nem olvasható.")
+        value = config.get("defaultSettings", {}).get("enviromentOptions") or []
+    value = [e for e in value if e.get("key") != VAR]
+    return value + [{"key": VAR, "value": "1"}] if enabled else value
+
+
+def _heroic_on(value):
+    return any(e.get("key") == VAR and e.get("value") not in ("", "0") for e in value or [])
+
+
+# --- Steam ----------------------------------------------------------------
+_TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|([{}])')
+_APPS = ["userlocalconfigstore", "software", "valve", "steam", "apps"]
+
+
+def _steam_path():
+    files = [p for p in (STEAM / "userdata").glob("*/config/localconfig.vdf")
+             if p.parts[-3] != "0"]
+    if not files:
+        raise IndicatorError("Nem található a Steam localconfig.vdf fájlja.")
+    return max(files, key=lambda p: p.stat().st_mtime)     # az utoljára használt fiók
+
+
+def _steam_locate(text, appid):
+    """(a LaunchOptions értékének tartománya vagy None, az app blokk '{' utáni pozíciója)"""
+    stack, key, want, start, span = [], None, _APPS + [appid], None, None
+    for m in _TOKEN.finditer(text):
+        if m.group(2) == "{":
+            stack.append((key or "").lower())
+            key = None
+            if stack == want:
+                start = m.end()
+        elif m.group(2) == "}":
+            if not stack:
+                raise IndicatorError("Hibás localconfig.vdf.")
+            stack.pop()
+            key = None
+        elif key is None:
+            key = m.group(1)
+        else:
+            if stack == want and key.lower() == "launchoptions":
+                span = m.span(1)
+            key = None
+    if stack:
+        raise IndicatorError("Hibás localconfig.vdf.")
+    if start is None:
+        raise IndicatorError("A játék nem szerepel a Steam helyi beállításaiban.")
+    return span, start
+
+
+def _steam_text():
+    path = _steam_path()
+    with open(path, encoding="utf-8", newline="") as f:
+        return path, f.read()
+
+
+def _steam_get(appid):
+    _, text = _steam_text()
+    span, _ = _steam_locate(text, appid)
+    return re.sub(r"\\(.)", r"\1", text[slice(*span)]) if span else None
+
+
+def _steam_set(appid, value):
+    path, text = _steam_text()
+    span, start = _steam_locate(text, appid)
+    escaped = (value or "").replace("\\", "\\\\").replace('"', '\\"')
+    if span:
+        text = text[:span[0]] + escaped + text[span[1]:]
+    elif value:
+        text = text[:start] + '\n' + '\t' * 6 + f'"LaunchOptions"\t\t"{escaped}"' + text[start:]
+    _steam_locate(text, appid)                             # írás előtt: még mindig ép?
+    _write(path, text)
+
+
+def _steam_with(value, enabled):
+    rest = re.sub(rf"(?<!\S){VAR}=\S*\s*", "", value or "")
+    if not enabled:
+        return rest
+    if "%command%" not in rest.lower():
+        if "%" in rest:
+            raise IndicatorError(f"Elgépelt indítási opció a Steamben, előbb javítsd: {rest}")
+        rest = f"%command% {rest}".rstrip()
+    return f"{VAR}=1 {rest}"
+
+
+def _steam_on(value):
+    return bool(re.search(rf"(?<!\S){VAR}=[^0\s]", value or ""))
+
+
+BACKENDS = {"heroic": (_heroic_get, _heroic_set, _heroic_with, _heroic_on),
+            "steam": (_steam_get, _steam_set, _steam_with, _steam_on)}
+
+
+# --------------------------------------------------------------------------
+# Kérések és alkalmazásuk
+# --------------------------------------------------------------------------
+def _state_path():
+    return STATE_DIR / "indicator.json"
+
+
+def load_state():
+    """{'heroic:<id>': {launcher, id, name, wanted, [original, written]}}"""
+    path = _state_path()
+    if not path.exists():
+        return {}
+    state = _load_json(path)
+    if not isinstance(state, dict):
+        raise IndicatorError(f"Sérült állapotfájl: {path}")
+    return state
+
+
+def _save_state(state):
+    _write(_state_path(), json.dumps(state, ensure_ascii=False, indent=2), backup=False)
+
+
+def key_of(target):
+    return f"{target['launcher']}:{target['id']}"
+
+
+def is_enabled(target):
+    get, _, _, on = BACKENDS[target["launcher"]]
+    return on(get(target["id"]))
+
+
+def wanted(target):
+    """A kért állapot; ha nincs kérés, a ténylegesen beállított."""
+    entry = load_state().get(key_of(target))
+    return entry["wanted"] if entry else is_enabled(target)
+
+
+def request(target, name, enabled):
+    BACKENDS[target["launcher"]][2](BACKENDS[target["launcher"]][0](target["id"]), enabled)
+    state = load_state()                                   # fent: a hiba most derüljön ki
+    entry = state.setdefault(key_of(target), {})
+    entry.update(launcher=target["launcher"], id=target["id"], name=name, wanted=enabled)
+    _save_state(state)
+
+
+def apply_pending():
+    """Beírja a függő kéréseket, ahol a launcher nem fut. -> {kulcs: hibaüzenet}"""
+    state, errors, running = load_state(), {}, {}
+    for key, entry in list(state.items()):
+        get, put, change, on = BACKENDS[entry["launcher"]]
+        try:
+            current = get(entry["id"])
+            if on(current) != entry["wanted"]:
+                launcher = entry["launcher"]
+                if launcher not in running:
+                    running[launcher] = launcher_running(launcher)
+                if running[launcher]:
+                    continue
+                if entry["wanted"]:
+                    new = change(current, True)
+                    # Előbb az eredeti érték mentése, hogy megszakadás után is visszaállítható legyen.
+                    entry.update(original=current, written=new)
+                    _save_state(state)
+                elif "written" in entry and current == entry["written"]:
+                    new = entry["original"]                # közben nem nyúltak hozzá
+                else:
+                    new = change(current, False)
+                put(entry["id"], new)
+            if not entry["wanted"]:
+                del state[key]
+                _save_state(state)
+        except (IndicatorError, OSError, UnicodeError) as exc:
+            errors[key] = str(exc)
+    return errors
