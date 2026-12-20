@@ -1,4 +1,5 @@
-"""FSR 4 jelző (PROTON_FSR4_INDICATOR=1) ki/be kapcsolása játékonként.
+"""Proton-kapcsolók játékonként: FSR 4 jelző (PROTON_FSR4_INDICATOR=1) és
+OptiScaler (PROTON_USE_OPTISCALER=1; a Proton tölti le és teszi a prefixbe).
 
 A Heroic és a Steam is memóriában tartja a beállításait, és kilépéskor vagy
 módosításkor felülírja a fájlt. Ezért a kérés előbb egy saját állapotfájlba kerül,
@@ -14,6 +15,8 @@ import time
 from pathlib import Path
 
 VAR = "PROTON_FSR4_INDICATOR"
+OPTISCALER = "PROTON_USE_OPTISCALER"
+LABELS = {VAR: "FSR 4 jelző", OPTISCALER: "OptiScaler"}
 HOME = Path.home()
 HEROIC = HOME / ".config/heroic"
 STEAM = HOME / ".local/share/Steam"
@@ -143,21 +146,28 @@ def _heroic_set(app, value):
     _write(_heroic_path(app), json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _heroic_with(value, enabled):
+def _heroic_global_env():
+    config = _load_json(HEROIC / "config.json")
+    if not isinstance(config, dict):
+        raise IndicatorError("A Heroic globális beállítása nem olvasható.")
+    return config.get("defaultSettings", {}).get("enviromentOptions") or []
+
+
+def _heroic_with(value, enabled, var):
     if value is None:
         if not enabled:
             return None
         # A saját lista lecseréli a globálist, ezért az örökölt változókat át kell venni.
-        config = _load_json(HEROIC / "config.json")
-        if not isinstance(config, dict):
-            raise IndicatorError("A Heroic globális beállítása nem olvasható.")
-        value = config.get("defaultSettings", {}).get("enviromentOptions") or []
-    value = [e for e in value if e.get("key") != VAR]
-    return value + [{"key": VAR, "value": "1"}] if enabled else value
+        value = _heroic_global_env()
+    value = [e for e in value if e.get("key") != var]
+    if enabled:
+        return value + [{"key": var, "value": "1"}]
+    # Ha csak az örökölt lista maradt, a játék újra örökölje (pl. több kapcsoló után).
+    return None if value == _heroic_global_env() else value
 
 
-def _heroic_on(value):
-    return any(e.get("key") == VAR and e.get("value") not in ("", "0") for e in value or [])
+def _heroic_on(value, var):
+    return any(e.get("key") == var and e.get("value") not in ("", "0") for e in value or [])
 
 
 # --- Steam ----------------------------------------------------------------
@@ -224,19 +234,19 @@ def _steam_set(appid, value):
     _write(path, text)
 
 
-def _steam_with(value, enabled):
-    rest = re.sub(rf"(?<!\S){VAR}=\S*\s*", "", value or "")
+def _steam_with(value, enabled, var):
+    rest = re.sub(rf"(?<!\S){var}=\S*\s*", "", value or "")
     if not enabled:
         return rest
     if "%command%" not in rest.lower():
         if "%" in rest:
             raise IndicatorError(f"Elgépelt indítási opció a Steamben, előbb javítsd: {rest}")
         rest = f"%command% {rest}".rstrip()
-    return f"{VAR}=1 {rest}"
+    return f"{var}=1 {rest}"
 
 
-def _steam_on(value):
-    return bool(re.search(rf"(?<!\S){VAR}=[^0\s]", value or ""))
+def _steam_on(value, var):
+    return bool(re.search(rf"(?<!\S){var}=[^0\s]", value or ""))
 
 
 BACKENDS = {"heroic": (_heroic_get, _heroic_set, _heroic_with, _heroic_on),
@@ -251,13 +261,15 @@ def _state_path():
 
 
 def load_state():
-    """{'heroic:<id>': {launcher, id, name, wanted, [original, written]}}"""
+    """{kulcs: {launcher, id, name, var, wanted, [original, written]}}"""
     path = _state_path()
     if not path.exists():
         return {}
     state = _load_json(path)
     if not isinstance(state, dict):
         raise IndicatorError(f"Sérült állapotfájl: {path}")
+    for entry in state.values():
+        entry.setdefault("var", VAR)                       # régebbi állapotfájl
     return state
 
 
@@ -265,26 +277,28 @@ def _save_state(state):
     _write(_state_path(), json.dumps(state, ensure_ascii=False, indent=2), backup=False)
 
 
-def key_of(target):
-    return f"{target['launcher']}:{target['id']}"
+def key_of(target, var=VAR):
+    base = f"{target['launcher']}:{target['id']}"
+    return base if var == VAR else f"{base}:{var}"
 
 
-def is_enabled(target):
+def is_enabled(target, var=VAR):
     get, _, _, on = BACKENDS[target["launcher"]]
-    return on(get(target["id"]))
+    return on(get(target["id"]), var)
 
 
-def wanted(target):
+def wanted(target, var=VAR):
     """A kért állapot; ha nincs kérés, a ténylegesen beállított."""
-    entry = load_state().get(key_of(target))
-    return entry["wanted"] if entry else is_enabled(target)
+    entry = load_state().get(key_of(target, var))
+    return entry["wanted"] if entry else is_enabled(target, var)
 
 
-def request(target, name, enabled):
-    BACKENDS[target["launcher"]][2](BACKENDS[target["launcher"]][0](target["id"]), enabled)
-    state = load_state()                                   # fent: a hiba most derüljön ki
-    entry = state.setdefault(key_of(target), {})
-    entry.update(launcher=target["launcher"], id=target["id"], name=name, wanted=enabled)
+def request(target, name, enabled, var=VAR):
+    get, _, change, _ = BACKENDS[target["launcher"]]
+    change(get(target["id"]), enabled, var)                # a hiba most derüljön ki
+    state = load_state()
+    entry = state.setdefault(key_of(target, var), {})
+    entry.update(launcher=target["launcher"], id=target["id"], name=name, var=var, wanted=enabled)
     _save_state(state)
 
 
@@ -293,23 +307,24 @@ def apply_pending():
     state, errors, running = load_state(), {}, {}
     for key, entry in list(state.items()):
         get, put, change, on = BACKENDS[entry["launcher"]]
+        var = entry["var"]
         try:
             current = get(entry["id"])
-            if on(current) != entry["wanted"]:
+            if on(current, var) != entry["wanted"]:
                 launcher = entry["launcher"]
                 if launcher not in running:
                     running[launcher] = launcher_running(launcher)
                 if running[launcher]:
                     continue
                 if entry["wanted"]:
-                    new = change(current, True)
+                    new = change(current, True, var)
                     # Előbb az eredeti érték mentése, hogy megszakadás után is visszaállítható legyen.
                     entry.update(original=current, written=new)
                     _save_state(state)
                 elif "written" in entry and current == entry["written"]:
                     new = entry["original"]                # közben nem nyúltak hozzá
                 else:
-                    new = change(current, False)
+                    new = change(current, False, var)
                 put(entry["id"], new)
             if not entry["wanted"]:
                 del state[key]

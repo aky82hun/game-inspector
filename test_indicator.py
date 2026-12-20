@@ -97,6 +97,33 @@ class Tests(unittest.TestCase):
         self.switch("steam", "40", False)
         self.assertEqual(ind._steam_get("40"), "-dx12")
 
+    def test_two_switches_on_one_game(self):
+        self.switch("heroic", "g", True)
+        target = {"launcher": "heroic", "id": "g"}
+        ind.request(target, "Játék", True, ind.OPTISCALER)
+        ind.apply_pending()
+        self.assertEqual([e["key"] for e in self.env()], ["MANGOHUD", ind.VAR, ind.OPTISCALER])
+        self.assertTrue(ind.wanted(target, ind.OPTISCALER))
+        self.switch("heroic", "g", False)                    # a jelző ki, az OptiScaler marad
+        self.assertEqual([e["key"] for e in self.env()], ["MANGOHUD", ind.OPTISCALER])
+        ind.request(target, "Játék", False, ind.OPTISCALER)
+        ind.apply_pending()
+        self.assertIsNone(self.env())                        # újra a globálist örökli
+        self.assertEqual(ind.load_state(), {})
+
+        self.switch("steam", "10", True)
+        ind.request({"launcher": "steam", "id": "10"}, "x", True, ind.OPTISCALER)
+        ind.apply_pending()
+        self.assertEqual(ind._steam_get("10"),
+                         f'{ind.OPTISCALER}=1 {ind.VAR}=1 A="b,c" run %command%')
+
+    def test_old_state_file(self):
+        ind.STATE_DIR.mkdir(parents=True)
+        ind._state_path().write_text(json.dumps(
+            {"heroic:g": {"launcher": "heroic", "id": "g", "name": "x", "wanted": True}}))
+        self.assertEqual(ind.apply_pending(), {})
+        self.assertTrue(ind.is_enabled({"launcher": "heroic", "id": "g"}))
+
     def test_steam_typo_refused(self):
         with self.assertRaises(ind.IndicatorError):
             ind.request({"launcher": "steam", "id": "30"}, "x", True)

@@ -10,7 +10,19 @@ használ egy Protonnal vagy Wine-nal futó játék.
 - **Teljesítmény:** GPU- és CPU-terhelés, VRAM, hőmérséklet, fogyasztás és memória grafikonon,
   CSV-mentéssel.
 - **Telepített játékok:** a Steam és a Heroic játékaiban található felskálázó DLL-ek és a beállított Proton.
-- **FSR 4 jelző:** játékonként be- és kikapcsolható `PROTON_FSR4_INDICATOR=1` (Steam, Heroic).
+- **Kapcsolók játékonként** (Steam, Heroic), a futó és a telepített játékoknál is:
+  - **FSR 4 jelző** (`PROTON_FSR4_INDICATOR=1`): vízjel, ha az FSR 4 ténylegesen fut.
+  - **OptiScaler** (`PROTON_USE_OPTISCALER=1`): a Proton induláskor letölti a legújabb OptiScalert,
+    ellenőrzi, és a játék prefixébe teszi (a játék mappájába nem ír). Játék közben az Insert
+    billentyűvel nyílik a menüje, ahol az FSR is beállítható. Akkor ér valamit, ha a játék DLSS-t,
+    XeSS-t vagy FSR-t kínál. Anti-cheattel rendelkező játéknál a program figyelmeztet.
+
+  Mindkettőhöz Proton-CachyOS vagy GE-Proton kell.
+
+  Ha a játék vagy a launcher éppen fut, a program felajánlja az azonnali érvényesítést: jóváhagyás
+  után leállítja a játékot (a nem mentett állás elvész), bezárja a Heroicot vagy a Steamet, beírja
+  a beállítást, majd újraindítja a launchert és a játékot. Ha a launcher más játékot is futtat,
+  nem csinálja meg.
 
 ## Követelmények
 
@@ -49,9 +61,11 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
 
 - A betöltött DLL azt mutatja, mi érhető el, nem azt, hogy a játék menüjében mi van kiválasztva.
 - A játékba fordított felskálázó (például FSR 2 vagy TSR) nem látszik, mert nincs külön DLL-je.
-- A futó játékhoz a program nem nyúl hozzá. Egyedül az FSR 4 jelző kapcsolója ír fájlba: a Steam
-  vagy a Heroic játékonkénti beállításába, csak akkor, amikor a launcher nem fut. Előtte mentést
-  készít ide: `~/.local/state/game-inspector/backups`.
+- A futó játékhoz a program nem nyúl hozzá. Egyedül a kapcsolók írnak fájlba: a Steam indítási
+  opcióiba vagy a Heroic játékonkénti környezeti változói közé, csak akkor, amikor a launcher nem
+  fut. Előtte mentést készít ide: `~/.local/state/game-inspector/backups`. Kikapcsoláskor az
+  eredeti beállítás áll vissza.
+- Az OptiScaler online, anti-cheattel védett játékban kitiltást okozhat.
 - A mentett jelentés tartalmazza a mappák útvonalát, így a felhasználónevedet is. Megosztás előtt nézd át.
 
 ## Tesztek

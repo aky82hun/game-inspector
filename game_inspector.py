@@ -29,6 +29,7 @@ from pathlib import Path
 import indicator
 import library
 import perf
+import restart
 
 # --------------------------------------------------------------------------
 # Ismert modulok: (regex a kisbetűs fájlnévre, kategória, megnevezés)
@@ -125,8 +126,8 @@ class Report:
     sections: list = field(default_factory=list)   # (cím, [(kulcs, érték)])
     modules: list = field(default_factory=list)
     env: list = field(default_factory=list)
-    target: dict | None = None      # launcher-bejegyzés az FSR 4 jelzőhöz
-    target_note: str = ""           # miért nem kapcsolható
+    target: dict | None = None      # launcher-bejegyzés a kapcsolókhoz
+    switches: dict = field(default_factory=dict)   # lásd switch_info()
 
 
 # --------------------------------------------------------------------------
@@ -503,14 +504,26 @@ def fsr_file_version(name, path, version):
     return ".".join(version.split(".")[:3]), False
 
 
+ANTICHEAT = [
+    (re.compile(r"(easyanticheat.*|start_protected_game)(\.(exe|dll|sys))?\Z", re.I), "Easy Anti-Cheat"),
+    (re.compile(r"(beservice(_x64)?\.exe|beclient(_x64)?\.dll|battleye.*)\Z", re.I), "BattlEye"),
+]
+
+
 def find_upscalers(root, max_dirs=20000):
-    """(a mappában lévő felskálázó DLL-ek, végigért-e a keresés)"""
-    found = []
+    """(a mappában lévő felskálázó DLL-ek, végigért-e a keresés, talált anti-cheat rendszerek)"""
+    found, anticheat = [], set()
     if not root or root.count("/") < 2:
-        return found, True
-    for visited, (directory, _dirs, files) in enumerate(os.walk(root)):
+        return found, True, []
+    complete = True
+    for visited, (directory, dirs, files) in enumerate(os.walk(root)):
         if visited >= max_dirs:
-            return found, False
+            complete = False
+            break
+        for name in dirs + files:
+            for regex, label in ANTICHEAT:
+                if regex.match(name):
+                    anticheat.add(label)
         for name in files:
             if not name.lower().endswith(".dll"):
                 continue
@@ -521,13 +534,62 @@ def find_upscalers(root, max_dirs=20000):
                         found.append(Module(name, path, pe_info(path).get("version", ""),
                                             category, label, "Játék"))
                     break
-    return sorted(found, key=lambda m: (m.category, m.name.lower(), m.path)), True
+    found.sort(key=lambda m: (m.category, m.name.lower(), m.path))
+    return found, complete, sorted(anticheat)
 
 
-def unused_upscalers(root, loaded):
-    """A játék mappájában lévő, de be nem töltött felskálázó DLL-ek."""
-    return sorted({(m.name, f"{m.label}, {m.version or '?'}") for m in find_upscalers(root)[0]
-                   if m.name.lower() not in loaded})
+@lru_cache(maxsize=32)
+def proton_features(proton_dir):
+    """Mely kapcsolókat ismeri ez a Proton (a szkriptjéből)."""
+    script = read_bytes(os.path.join(proton_dir, "proton")) if proton_dir else b""
+    return frozenset(var for var in indicator.LABELS if var.encode() in script)
+
+
+@lru_cache(maxsize=1)
+def optiscaler_version():
+    """A Proton által legutóbb letöltött OptiScaler-lista legújabb verziója."""
+    path = Path.home() / ".cache/protonfixes/upscalers/manifest.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf-8")).get("optiscaler", [])
+        return [i["version"] for i in items if not i.get("is_dev_file")][-1]
+    except (OSError, ValueError, KeyError, IndexError, AttributeError):
+        return ""
+
+
+def switch_info(proton_dir, target, modules, anticheat):
+    """A kapcsolók állapota egy játékhoz:
+    blocked: {változó: miért nem kapcsolható vagy None}, opti: rövid értékelés,
+    warning: megerősítést kérő figyelmeztetés, hint: tájékoztatás."""
+    supported = proton_features(proton_dir)
+    blocked = {}
+    for var in indicator.LABELS:
+        if not target:
+            blocked[var] = "nem azonosítható a játék Steam- vagy Heroic-bejegyzése."
+        elif var not in supported:
+            blocked[var] = "a beállított Proton nem ismeri (Proton-CachyOS vagy GE-Proton kell)."
+        else:
+            blocked[var] = None
+    names = {m.name.lower() for m in modules}
+    inputs = [title for title, regex in (
+        ("DLSS", r"nvngx_dlss\.dll"), ("XeSS", r"libxess(_dx11)?\.dll"),
+        ("FSR 3.1+", r"amd_fidelityfx_(dx12|vk|upscaler_dx12)\.dll"), ("FSR 2/3", r"ffx_fsr.*"))
+        if any(re.match(regex + r"\Z", n) for n in names)]
+    warning = hint = ""
+    if anticheat:
+        warning = (f"A játékban anti-cheat van ({', '.join(anticheat)}). Az OptiScaler a játékba "
+                   "töltődik, ezért online módban kitiltást okozhat. Csak offline használd.")
+    if not inputs:
+        hint = ("Nem látszik DLSS, XeSS vagy FSR DLL. Az OptiScaler csak akkor ér valamit, ha a "
+                "játék menüjében van ilyen felskálázó (pl. beépített FSR 2/3).")
+    if blocked[indicator.OPTISCALER] and target:
+        opti = "Proton nem támogatja"
+    elif anticheat:
+        opti = "Anti-cheat!"
+    elif inputs:
+        opti = f"Kipróbálható ({', '.join(inputs)})"
+    else:
+        opti = "Nincs látható bemenet"
+    return {"blocked": blocked, "opti": opti, "warning": warning, "hint": hint}
 
 
 @dataclass
@@ -537,6 +599,9 @@ class InstalledReport:
     modules: list
     complete: bool
     fsr4: str           # cserélhető-e FSR 4-re
+    anticheat: list = field(default_factory=list)
+    target: dict | None = None
+    switches: dict = field(default_factory=dict)
 
     def versions(self, pattern):
         found = set()
@@ -566,7 +631,7 @@ def scan_installed():
         if not game.folder and any(e != game.executable and e.startswith(root + "/")
                                    for e in executables):
             root = os.path.dirname(game.executable)
-        modules, complete = find_upscalers(root)
+        modules, complete, anticheat = find_upscalers(root)
         names = " ".join(m.name.lower() for m in modules)
         if re.search(r"amd_fidelityfx_(upscaler_|loader_)?dx12\.dll", names):
             fsr4 = "Igen"
@@ -576,7 +641,9 @@ def scan_installed():
             fsr4 = "Nem (régebbi FSR)"
         else:
             fsr4 = "Nincs FSR DLL"
-        out.append(InstalledReport(game, root, modules, complete, fsr4))
+        target = ({"launcher": game.launcher.lower(), "id": game.app_id} if game.app_id else None)
+        out.append(InstalledReport(game, root, modules, complete, fsr4, anticheat, target,
+                                   switch_info(game.proton_dir, target, modules, anticheat)))
     return out
 
 
@@ -774,7 +841,9 @@ def analyze(game):
                     text += f" → FSR {version}" + (" (a DLL-ből kiolvasva)" if guess else "")
             rows.append((module.name, f"{text} [{module.origin}]"))
     report.sections.append(("Betöltött felskálázók", rows or [("-", "nincs")]))
-    unused = unused_upscalers(root, names)
+    found, _complete, anticheat = find_upscalers(root)
+    unused = sorted({(m.name, f"{m.label}, {m.version or '?'}") for m in found
+                     if m.name.lower() not in names})
     if unused:
         report.sections.append(("A játék mappájában van, de nincs betöltve", unused))
 
@@ -798,15 +867,28 @@ def analyze(game):
     system.append(("Kernel", os.uname().release))
     report.sections.append(("Rendszer", system))
 
-    if not proton or b"PROTON_FSR4_INDICATOR" not in read_bytes(os.path.join(proton, "proton")):
-        report.target_note = "Ez a Proton-verzió (vagy natív játék) nem ismeri az FSR 4 jelzőt."
-    else:
-        report.target = indicator.find_target(env, exe_path)
-        if not report.target:
-            report.target_note = "Nem azonosítható a játék Steam- vagy Heroic-bejegyzése."
+    if anticheat:
+        report.verdict.append(("warn", f"Anti-cheat a játék mappájában: {', '.join(anticheat)}."))
+    report.target = indicator.find_target(env, exe_path) if proton else None
+    report.switches = switch_info(proton, report.target,
+                                  [m for m in modules if m.category in (UPSCALER, FRAMEGEN)] + found,
+                                  anticheat)
     report.env = sorted((k, "***" if SECRET.search(k) else v) for k, v in env.items()
                         if k.startswith(ENV_PREFIXES))
     return report
+
+
+def running_targets():
+    """A futó játékok a launcher-bejegyzésükkel: [(Game, target vagy None, prefix)]"""
+    out = []
+    for game in find_games():
+        env = environ(game.pid)
+        base = re.split(r"[\\/]", game.exe)[-1].lower()
+        exe_path = next((p for p in mapped_files(game.pid)
+                         if os.path.basename(p).lower() == base), "")
+        prefix = env.get("STEAM_COMPAT_DATA_PATH") or env.get("WINEPREFIX") or ""
+        out.append((game, indicator.find_target(env, exe_path), prefix))
+    return out
 
 
 def report_text(report, all_modules=False):
@@ -855,8 +937,75 @@ def run_gui(screenshot=None):
                 return False
             return not self.text or self.text in " ".join(cells).lower()
 
+    class ToggleBar(QWidget):
+        """OptiScaler és FSR 4 jelző egy játékhoz (a következő indítástól)."""
+
+        def __init__(self, window):
+            super().__init__()
+            self.window, self.target, self.name, self.info = window, None, "", {}
+            row = QHBoxLayout(self)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(QLabel("A következő indítástól:"))
+            self.boxes = {}
+            for var in (indicator.OPTISCALER, indicator.VAR):
+                box = QCheckBox(indicator.LABELS[var], enabled=False)
+                box.clicked.connect(lambda on, v=var: self.clicked(v, on))
+                self.boxes[var] = box
+                row.addWidget(box)
+            self.note = QLabel()
+            self.note.setWordWrap(True)
+            row.addWidget(self.note, 1)
+
+        def set_target(self, target, name, info):
+            self.target, self.name, self.info = target, name, info
+            self.refresh()
+
+        def clicked(self, var, on):
+            if on and var == indicator.OPTISCALER and self.info.get("warning"):
+                answer = QMessageBox.question(self.window, "OptiScaler",
+                                              self.info["warning"] + "\n\nBiztosan bekapcsolod?")
+                if answer != QMessageBox.StandardButton.Yes:
+                    self.boxes[var].setChecked(False)
+                    return
+            if self.window.set_indicator(self.target, self.name, on, var):
+                self.window.offer_restart(self.target, self.name)
+
+        def refresh(self, error=""):
+            notes = [error] if error else []
+            blocked = self.info.get("blocked", {})
+            for var, box in self.boxes.items():
+                label, reason = indicator.LABELS[var], blocked.get(var)
+                if not self.target or reason or error:
+                    box.setEnabled(False)
+                    box.setChecked(False)
+                    if reason and self.target:
+                        notes.append(f"{label}: {reason}")
+                    continue
+                try:
+                    box.setChecked(indicator.wanted(self.target, var))
+                    box.setEnabled(True)
+                    status = self.window.toggle_status.get(indicator.key_of(self.target, var))
+                    if status:
+                        notes.append(f"{label}: {status}")
+                except (indicator.IndicatorError, OSError, UnicodeError) as exc:
+                    box.setEnabled(False)
+                    notes.append(f"{label}: {exc}")
+            if self.target and not error and not blocked.get(indicator.OPTISCALER):
+                version = optiscaler_version()
+                if self.boxes[indicator.OPTISCALER].isChecked():
+                    notes.append(f"OptiScaler{' ' + version if version else ''}: a Proton tölti le "
+                                 "induláskor; játék közben az Insert billentyűvel nyílik a menüje.")
+                for key in ("warning", "hint"):
+                    if self.info.get(key):
+                        notes.append(self.info[key])
+            if not self.target and self.info:
+                notes.append(next(iter(blocked.values()), "") or "")
+            self.note.setText("\n".join(n for n in notes if n))
+
     class Window(QMainWindow):
         analyzed = Signal(int, object, str)      # kérés sorszáma, Report, hiba
+        restart_progress = Signal(str)
+        restart_done = Signal(str)               # hibaüzenet, vagy üres
         scanned = Signal(object, str)            # InstalledReport lista, hiba
 
         def __init__(self):
@@ -867,6 +1016,9 @@ def run_gui(screenshot=None):
             self.analyzed.connect(self.on_analyzed)
             self.scanned.connect(self.on_scanned)
             self.installed, self.scanning = None, False
+            self.toggle_status, self.restarting = {}, False
+            self.restart_progress.connect(lambda text: self.statusBar().showMessage(text))
+            self.restart_done.connect(self.on_restart_done)
 
             self.games = QListWidget()
             self.games.currentItemChanged.connect(lambda *_: self.start_analysis())
@@ -877,10 +1029,10 @@ def run_gui(screenshot=None):
             box.addWidget(QLabel("Futó játékok"))
             box.addWidget(self.games)
             box.addWidget(refresh)
-            self.flagged_label = QLabel("FSR 4 jelző bekapcsolva")
+            self.flagged_label = QLabel("Bekapcsolt kapcsolók")
             self.flagged = QListWidget()
             self.flagged.setMaximumHeight(130)
-            self.flagged.setToolTip("A pipa kivételével a játék következő indításakor már nem lesz jelző.")
+            self.flagged.setToolTip("A pipa kivételével a játék következő indításától kikapcsol.")
             self.flagged.itemChanged.connect(self.on_flagged_changed)
             box.addWidget(self.flagged_label)
             box.addWidget(self.flagged)
@@ -922,15 +1074,9 @@ def run_gui(screenshot=None):
             bottom.addWidget(save)
             right = QWidget()
             box = QVBoxLayout(right)
-            self.fsr_box = QCheckBox("FSR 4 jelző a következő indításnál", enabled=False)
-            self.fsr_box.clicked.connect(self.on_indicator_clicked)
-            self.fsr_note = QLabel()
-            self.fsr_note.setWordWrap(True)
-            fsr_bar = QHBoxLayout()
-            fsr_bar.addWidget(self.fsr_box)
-            fsr_bar.addWidget(self.fsr_note, 1)
+            self.running_bar = ToggleBar(self)
             box.addWidget(self.tabs)
-            box.addLayout(fsr_bar)
+            box.addWidget(self.running_bar)
             box.addLayout(bottom)
 
             splitter = QSplitter()
@@ -966,8 +1112,9 @@ def run_gui(screenshot=None):
             bar.addWidget(search)
             bar.addWidget(self.rescan)
             note = QLabel("A játékmappákban talált DLL-ek. Az „FSR 4 csere” azt jelzi, hogy a játék "
-                          "DLL-je alapján a Proton elvileg FSR 4-re cserélheti; a játékba fordított "
-                          "felskálázó nem látszik.")
+                          "DLL-je alapján a Proton elvileg FSR 4-re cserélheti. Ahol nem, ott az "
+                          "OptiScaler segíthet, ha a játék DLSS-t vagy XeSS-t kínál. A játékba "
+                          "fordított felskálázó nem látszik.")
             note.setWordWrap(True)
             self.lib_detail = QTextBrowser()
             halves = QSplitter(Qt.Orientation.Vertical)
@@ -979,6 +1126,8 @@ def run_gui(screenshot=None):
             box.addLayout(bar)
             box.addWidget(note)
             box.addWidget(halves, 1)
+            self.installed_bar = ToggleBar(self)
+            box.addWidget(self.installed_bar)
             return page
 
         def scan(self):
@@ -1003,15 +1152,15 @@ def run_gui(screenshot=None):
                 self.lib_detail.setPlainText(f"Nem sikerült: {error}")
                 return
             self.installed = reports
-            headers = (["Játék", "Indító", "Proton", "FSR 4 csere"]
+            headers = (["Játék", "Indító", "Proton", "FSR 4 csere", "OptiScaler"]
                        + [title for title, _ in INSTALLED_COLUMNS] + ["Mappa"])
             self.fill(self.lib_model, headers, [
-                [r.game.name, r.game.launcher, r.game.proton, r.fsr4]
+                [r.game.name, r.game.launcher, r.game.proton, r.fsr4, r.switches["opti"]]
                 + [r.versions(pattern) or "-" for _, pattern in INSTALLED_COLUMNS] + [r.root]
                 for r in reports])
             for row, report in enumerate(reports):
                 self.lib_model.item(row, 0).setData(report, Qt.ItemDataRole.UserRole)
-            for column, width in enumerate((250, 70, 170, 140, 90, 100, 100, 150)):
+            for column, width in enumerate((230, 70, 170, 120, 170, 80, 90, 90, 140)):
                 self.lib_table.setColumnWidth(column, width)
             self.lib_table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
             self.lib_detail.setPlainText(f"{len(reports)} játék. Válassz egyet a részletekhez.")
@@ -1027,8 +1176,11 @@ def run_gui(screenshot=None):
                 f"<td>{esc(os.path.relpath(os.path.dirname(m.path), report.root))}</td></tr>"
                 for m in report.modules) or "<tr><td>Nincs ismert felskálázó DLL.</td></tr>"
             partial = "" if report.complete else "<p>⚠ Túl nagy mappa, a keresés részleges.</p>"
-            self.lib_detail.setHtml(f"<h3>{esc(report.game.name)}</h3>{partial}"
+            anticheat = (f"<p>⚠ Anti-cheat: {esc(', '.join(report.anticheat))}</p>"
+                         if report.anticheat else "")
+            self.lib_detail.setHtml(f"<h3>{esc(report.game.name)}</h3>{partial}{anticheat}"
                                     f"<table cellpadding='3'>{rows}</table>")
+            self.installed_bar.set_target(report.target, report.game.name, report.switches)
 
         def closeEvent(self, event):
             self.timer.stop()
@@ -1048,55 +1200,113 @@ def run_gui(screenshot=None):
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             return table
 
-        def set_indicator(self, target, name, enabled):
+        def set_indicator(self, target, name, enabled, var=indicator.VAR):
             try:
-                indicator.request(target, name, enabled)
+                indicator.request(target, name, enabled, var)
+                ok = True
             except (indicator.IndicatorError, OSError, UnicodeError) as exc:
-                QMessageBox.warning(self, "FSR 4 jelző", str(exc))
+                QMessageBox.warning(self, indicator.LABELS[var], str(exc))
+                ok = False
             self.update_indicator()
+            return ok
 
-        def on_indicator_clicked(self, enabled):
-            if self.report and self.report.target:
-                self.set_indicator(self.report.target, self.report.game.name, enabled)
+        def offer_restart(self, target, name):
+            """Ha a játék vagy a launcher fut, felajánlja az azonnali érvényesítést."""
+            if self.restarting:
+                return
+            launcher = restart.NAMES[target["launcher"]]
+            running = running_targets()
+            game = next(((g, prefix) for g, t, prefix in running if t == target), None)
+            others = [g.name for g, t, _ in running
+                      if t and t != target and t["launcher"] == target["launcher"]]
+            if not game and not restart.launcher_pids(target["launcher"]):
+                return                            # semmi sem fut, a beírás azonnal megtörténik
+            if others:
+                QMessageBox.information(
+                    self, "Újraindítás", f"A {launcher} másik játékot is futtat: "
+                    f"{', '.join(others)}. A beállítás akkor íródik be, amikor bezárod a {launcher}-t.")
+                return
+            steps = ([f"leállítja: {game[0].name} (a nem mentett állás elvész!)"] if game else [])
+            steps += [f"bezárja a {launcher} programot", "beírja a beállítást",
+                      f"újraindítja a {launcher}" + (" programot és a játékot" if game else " programot")]
+            box = QMessageBox(QMessageBox.Icon.Question, "Érvényesítés most?",
+                              "A beállítás csak a következő indítástól él. A Game Inspector most:\n\n"
+                              + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)),
+                              parent=self)
+            now = box.addButton("Újraindítás most", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Később", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(now)
+            box.exec()
+            if box.clickedButton() != now:
+                return
+            info = ({"pid": game[0].pid, "exe": game[0].exe, "prefix": game[1], "name": game[0].name}
+                    if game else None)
+            self.restarting = True
+            for bar in (self.running_bar, self.installed_bar):
+                bar.setEnabled(False)
+
+            def work():
+                try:
+                    restart.run(target, info, self.restart_progress.emit)
+                    error = ""
+                except Exception as exc:          # a hiba a GUI-ban jelenjen meg
+                    error = str(exc) or type(exc).__name__
+                self.restart_done.emit(error)
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_restart_done(self, error):
+            self.restarting = False
+            for bar in (self.running_bar, self.installed_bar):
+                bar.setEnabled(True)
+            self.update_indicator()
+            if error:
+                self.statusBar().showMessage(f"Az újraindítás nem sikerült: {error}")
+                QMessageBox.warning(self, "Újraindítás", error)
+            else:
+                self.statusBar().showMessage("Kész, a beállítás érvényes.", 8000)
 
         def on_flagged_changed(self, item):
             entry = item.data(Qt.ItemDataRole.UserRole)
             enabled = item.checkState() == Qt.CheckState.Checked
             # A lista újraépül, ezt a jelzés lefutása után kell megtenni.
-            QTimer.singleShot(0, lambda: self.set_indicator(entry, entry["name"], enabled))
+            QTimer.singleShot(0, lambda: self.set_indicator(entry, entry["name"], enabled,
+                                                            entry["var"]))
 
         def update_indicator(self):
             """Függő kérések beírása, ha lehet, majd a kapcsolók frissítése."""
             launchers = {"heroic": "Heroic", "steam": "Steam"}
             try:
-                errors = indicator.apply_pending()
+                # Újraindítás közben a háttérszál írja be, ne fussanak egyszerre.
+                errors = {} if self.restarting else indicator.apply_pending()
                 state = indicator.load_state()
             except (indicator.IndicatorError, OSError) as exc:
-                self.fsr_box.setEnabled(False)
-                self.fsr_note.setText(str(exc))
+                for bar in (self.running_bar, self.installed_bar):
+                    bar.refresh(str(exc))
                 return
 
             def status(key, entry):
                 if key in errors:
                     return errors[key]
                 try:
-                    done = indicator.is_enabled(entry) == entry["wanted"]
+                    done = indicator.is_enabled(entry, entry["var"]) == entry["wanted"]
                 except (indicator.IndicatorError, OSError, UnicodeError) as exc:
                     return str(exc)
                 name = launchers[entry["launcher"]]
                 if done:
-                    return f"Beállítva ({name}), a következő indításnál látszik."
-                return (f"Függőben: lépj ki teljesen a {name} programból (a tálcáról is), "
+                    return f"beállítva ({name}), a következő indítástól érvényes."
+                return (f"függőben: lépj ki teljesen a {name} programból (a tálcáról is), "
                         "és hagyd nyitva ezt az ablakot, akkor íródik be.")
 
-            rows = [(key, entry, status(key, entry)) for key, entry in state.items()]
+            self.toggle_status = {key: status(key, entry) for key, entry in state.items()}
+            rows = [(key, entry, self.toggle_status[key]) for key, entry in state.items()]
             if rows != getattr(self, "flagged_rows", None):
                 self.flagged_rows = rows
                 self.flagged.blockSignals(True)
                 self.flagged.clear()
                 for key, entry, note in rows:
-                    suffix = "" if note.startswith("Beállítva") else "  (függőben)"
-                    item = QListWidgetItem(entry["name"] + suffix)
+                    suffix = "" if note.startswith("beállítva") else "  (függőben)"
+                    label = indicator.LABELS.get(entry["var"], entry["var"])
+                    item = QListWidgetItem(f"{entry['name']}: {label}{suffix}")
                     item.setData(Qt.ItemDataRole.UserRole, entry)
                     item.setToolTip(note)
                     item.setCheckState(Qt.CheckState.Checked if entry["wanted"]
@@ -1105,20 +1315,8 @@ def run_gui(screenshot=None):
                 self.flagged.blockSignals(False)
             self.flagged.setVisible(bool(rows))
             self.flagged_label.setVisible(bool(rows))
-
-            target = self.report.target if self.report else None
-            self.fsr_box.setEnabled(bool(target))
-            if not target:
-                self.fsr_box.setChecked(False)
-                self.fsr_note.setText(self.report.target_note if self.report else "")
-                return
-            key = indicator.key_of(target)
-            try:
-                self.fsr_box.setChecked(indicator.wanted(target))
-                self.fsr_note.setText(status(key, state[key]) if key in state else "")
-            except (indicator.IndicatorError, OSError, UnicodeError) as exc:
-                self.fsr_box.setEnabled(False)
-                self.fsr_note.setText(str(exc))
+            self.running_bar.refresh()
+            self.installed_bar.refresh()
 
         def tick(self):
             self.update_indicator()
@@ -1176,6 +1374,7 @@ def run_gui(screenshot=None):
                 return
             self.report = report
             self.perf.follow(report.game.pid, report.game.name)
+            self.running_bar.set_target(report.target, report.game.name, report.switches)
             self.summary.setHtml(self.to_html(report))
             self.fill(self.model, ["Név", "Verzió", "Kategória", "Forrás", "Leírás", "Útvonal"],
                       [(m.name, m.version, m.category, m.origin, m.label or m.description, m.path)
@@ -1280,7 +1479,8 @@ def main():
             print(json.dumps([asdict(r) for r in reports], ensure_ascii=False, indent=2))
             return 0
         for r in reports:
-            print(f"{r.game.name}  [{r.game.launcher}; {r.game.proton}]  FSR 4 csere: {r.fsr4}")
+            print(f"{r.game.name}  [{r.game.launcher}; {r.game.proton}]  FSR 4 csere: {r.fsr4}"
+                  f"  OptiScaler: {r.switches['opti']}")
             for title, pattern in INSTALLED_COLUMNS:
                 if r.versions(pattern):
                     print(f"    {title}: {r.versions(pattern)}")

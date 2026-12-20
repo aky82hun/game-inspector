@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,6 +40,9 @@ class LibraryTests(unittest.TestCase):
         reports = gi.scan_installed()
         self.assertEqual([(r.game.name, r.game.proton, r.fsr4) for r in reports],
                          [("Jatek", "ge", "Nem (régebbi FSR)")])
+        self.assertEqual(reports[0].target, {"launcher": "steam", "id": "5"})
+        # a "ge" Proton nem található, ezért nem kapcsolható
+        self.assertEqual(reports[0].switches["opti"], "Proton nem támogatja")
 
     def test_heroic_roots_do_not_swallow_neighbours(self):
         a = self.put("games/A/Binaries/Win64/a.exe")        # a gyökér túl magasra becsülhető
@@ -53,11 +57,37 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(result["A"].game.proton, "HIÁNYZIK: régi")
 
 
+class SwitchTests(unittest.TestCase):
+    def test_anticheat_and_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proton = Path(folder, "proton")
+            proton.mkdir()
+            (proton / "proton").write_text("PROTON_USE_OPTISCALER PROTON_FSR4_INDICATOR")
+            game = Path(folder, "game")
+            for name in ("EasyAntiCheat/x.txt", "eac4bf5fcd3e79bf.psocache", "bin/nvngx_dlss.dll"):
+                Path(game, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(game, name).write_text("")
+            modules, _complete, anticheat = gi.find_upscalers(str(game))
+            self.assertEqual(anticheat, ["Easy Anti-Cheat"])
+            target = {"launcher": "steam", "id": "1"}
+            info = gi.switch_info(str(proton), target, modules, anticheat)
+            self.assertEqual(info["opti"], "Anti-cheat!")
+            self.assertTrue(info["warning"])
+            self.assertEqual(set(info["blocked"].values()), {None})
+            info = gi.switch_info(str(proton), target, modules, [])
+            self.assertEqual((info["opti"], info["warning"], info["hint"]),
+                             ("Kipróbálható (DLSS)", "", ""))
+            self.assertIn("Nincs", gi.switch_info(str(proton), target, [], [])["opti"])
+            self.assertTrue(all(gi.switch_info("", None, [], [])["blocked"].values()))
+
+
 class PerfTests(unittest.TestCase):
     def test_sample(self):
         sampler = perf.Sampler(os.getpid(), lambda _pid: 2**30)
         sampler.sample()
-        sum(range(10**6))
+        start = time.process_time()
+        while time.process_time() - start < 0.05:      # a kernel 10 ms-os egységekben számol
+            pass
         sample = sampler.sample()
         self.assertEqual(sample["vram"], 1)
         self.assertGreater(sample["ram"], 0)
