@@ -6,7 +6,12 @@ import re
 import threading
 import time
 from collections import deque, namedtuple
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:                                   # a PySide6 csak a GUI-hoz kell
+    from PySide6.QtWidgets import QWidget
 
 DRM = Path("/sys/class/drm")
 HWMON = Path("/sys/class/hwmon")
@@ -24,27 +29,27 @@ CHARTS = [
 COLORS = ["#3b82c4", "#e07b1a", "#2e9e6b", "#b05cc4"]
 
 
-def number(path):
+def number(path: str | Path) -> int | None:
     try:
         return int(Path(path).read_text())
     except (OSError, ValueError):
         return None
 
 
-def card_devices(drm=DRM):
+def card_devices(drm: Path = DRM) -> list[Path]:
     """A kártyák eszközmappái (card0, card1, … card10), a csatlakozók (card1-DP-1) nélkül."""
     cards = [p for p in drm.glob("card*") if re.fullmatch(r"card\d+", p.name)]
     return [p / "device" for p in sorted(cards, key=lambda p: int(p.name[4:]))]
 
 
-def gpu_device():
+def gpu_device() -> Path | None:
     """A legtöbb VRAM-mal rendelkező AMD kártya (az integráltat így kihagyja)."""
     cards = [(number(p / "mem_info_vram_total") or 0, p) for p in card_devices()
              if (p / "gpu_busy_percent").exists()]
     return max(cards)[1] if cards else None
 
 
-def temperatures(folder):
+def temperatures(folder: Path) -> dict[str, float]:
     out = {}
     for path in folder.glob("temp*_input"):
         value = number(path)
@@ -57,7 +62,7 @@ def temperatures(folder):
     return out
 
 
-def cpu_temperature():
+def cpu_temperature() -> float | None:
     for folder in HWMON.glob("hwmon*"):
         try:
             name = (folder / "name").read_text().strip()
@@ -79,7 +84,7 @@ class Sampler:
         self.pid, self.vram = pid, vram
         self.device, self.last = gpu_device(), None
 
-    def sample(self):
+    def sample(self) -> dict[str, float] | None:
         """Egy minta, vagy None, ha a folyamat már nem fut."""
         try:
             stat = Path(f"/proc/{self.pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -89,7 +94,7 @@ class Sampler:
         if stat[0] in "ZX":
             return None
         now, ticks = time.monotonic(), int(stat[11]) + int(stat[12])
-        out = {"time": time.time()}
+        out: dict[str, float | None] = {"time": time.time()}
         if self.last and now > self.last[0]:
             seconds = (ticks - self.last[1]) / os.sysconf("SC_CLK_TCK")
             out["cpu"] = 100 * seconds / (now - self.last[0]) / (os.cpu_count() or 1)
@@ -113,7 +118,7 @@ class Sampler:
         return {k: v for k, v in out.items() if v is not None}
 
 
-def write_csv(path, samples):
+def write_csv(path: str, samples: Iterable[dict[str, float]]) -> None:
     keys = [key for chart in CHARTS for key, _ in chart[3]]
     with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
@@ -123,11 +128,11 @@ def write_csv(path, samples):
                             + [f"{s[k]:.2f}" if k in s else "" for k in keys])
 
 
-def nice_max(value):
+def nice_max(value: float) -> float:
     """Kerek tengelymaximum: 1, 2, 4, 5, 8, 10 × tízhatvány."""
     if value <= 0:
         return 1
-    power = 1
+    power: float = 1
     while power * 10 < value:
         power *= 10
     while power > value:
@@ -140,7 +145,7 @@ def nice_max(value):
 View = namedtuple("View", "visible end picked text line")
 
 
-def make_widget(vram, interval=1.0):
+def make_widget(vram: Callable[[int], int], interval: float = 1.0) -> "QWidget":
     """A Teljesítmény fül (a PySide6 csak a GUI-hoz kell, ezért itt töltődik be)."""
     from PySide6.QtCore import QPointF, QRectF, Qt, Signal
     from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF

@@ -7,7 +7,7 @@ import struct
 from functools import lru_cache
 
 
-def pe_info(path):
+def pe_info(path: str) -> dict[str, str]:
     try:
         st = os.stat(path)
     except OSError:
@@ -43,7 +43,7 @@ def _pe_info(path, _ino, _mtime, size):
         return {}
 
 
-def version_resource(rsrc):
+def version_resource(rsrc: bytes) -> dict[str, str]:
     start = rsrc.find("VS_VERSION_INFO".encode("utf-16le"))
     if start < 0:
         return {}
@@ -64,7 +64,7 @@ def version_resource(rsrc):
     return info
 
 
-def scan_file(path, pattern):
+def scan_file(path: str, pattern: bytes) -> tuple[bytes, ...]:
     """Egyedi regex-találatok egy fájlban (mmap-pel, gyorsítótárazva)."""
     try:
         st = os.stat(path)
@@ -84,7 +84,7 @@ def _scan_file(path, pattern, _ino, _mtime, size):
         return ()
 
 
-def embedded_fsr(path, major):
+def embedded_fsr(path: str, major: int) -> str:
     """A DLL-be fordított legmagasabb FSR verzió, pl. '4.1.1' (becslés)."""
     pattern = rb"(?<![\d.])" + str(major).encode() + rb"\.\d\.\d{1,2}(?![\d.])"
     found = [tuple(map(int, x.split(b"."))) for x in scan_file(path, pattern)]

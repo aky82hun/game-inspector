@@ -5,23 +5,26 @@ import re
 from dataclasses import dataclass, field
 
 import library
-from analysis import embedded_upscalers, find_upscalers, fsr_file_version, game_root, switch_info
+from analysis import (
+    Module, SwitchInfo, embedded_upscalers, find_upscalers, fsr_file_version, game_root, switch_info,
+)
 from catalog import UPSCALER_DLLS
+from indicator import Target
 
 
 @dataclass
 class InstalledReport:
     game: library.Installed
     root: str
-    modules: list
+    modules: list[Module]
     complete: bool
     fsr4: str           # cserélhető-e FSR 4-re
-    anticheat: list = field(default_factory=list)
-    target: dict | None = None
-    switches: dict = field(default_factory=dict)
-    embedded: list = field(default_factory=list)    # játékba fordított FSR
+    anticheat: list[str] = field(default_factory=list)
+    target: Target | None = None
+    switches: SwitchInfo | dict[str, object] = field(default_factory=dict)
+    embedded: list[str] = field(default_factory=list)    # játékba fordított FSR
 
-    def versions(self, pattern):
+    def versions(self, pattern: str) -> str:
         found = set()
         for m in self.modules:
             if re.match(pattern, m.name, re.I):
@@ -36,7 +39,7 @@ class InstalledReport:
 INSTALLED_COLUMNS = [(kind, UPSCALER_DLLS[kind]) for kind in ("FSR", "DLSS", "XeSS", "Frame gen")]
 
 
-def scan_installed():
+def scan_installed() -> list[InstalledReport]:
     games, out = library.installed_games(), []
     executables = [g.executable for g in games if g.executable]
     for game in games:
@@ -58,7 +61,8 @@ def scan_installed():
         embedded = embedded_upscalers(root)
         if embedded and fsr4 == "Nincs FSR DLL":
             fsr4 = "Nem (beépített FSR)"
-        target = ({"launcher": game.launcher.lower(), "id": game.app_id} if game.app_id else None)
+        target: Target | None = ({"launcher": game.launcher.lower(), "id": game.app_id}
+                                 if game.app_id else None)
         out.append(InstalledReport(game, root, modules, complete, fsr4, anticheat, target,
                                    switch_info(game.proton_dir, target, modules, anticheat, embedded),
                                    embedded))

@@ -18,7 +18,7 @@ class Game:
     kind: str       # "Proton/Wine" vagy "Natív"
 
 
-def steam_name(env):
+def steam_name(env: dict[str, str]) -> str:
     appid = env.get("SteamAppId") or env.get("SteamGameId") or ""
     install = env.get("STEAM_COMPAT_INSTALL_PATH", "")
     if appid.isdigit() and appid != "0" and "/steamapps/common/" in install:
@@ -29,7 +29,7 @@ def steam_name(env):
     return ""
 
 
-def name_from_path(exe):
+def name_from_path(exe: str) -> str:
     parts = [p for p in re.split(r"[\\/]", exe) if p]
     lower = [p.lower() for p in parts]
     if "common" in lower[:-2]:
@@ -45,10 +45,10 @@ def name_from_path(exe):
     return parts[-1] if parts else exe
 
 
-def drop_launcher_stubs(candidates):
+def drop_launcher_stubs(candidates: list[tuple[Game, str, bool]]) -> list[Game]:
     """Ha egy prefixben több Windows-folyamat fut (pl. Unreal indító + a valódi játék),
     csak a grafikát betöltőket tartja meg. candidates: [(Game, prefix, betölt-e grafikát)]"""
-    by_prefix = {}
+    by_prefix: dict[str, list[tuple[Game, bool]]] = {}
     for game, prefix, graphics in candidates:
         by_prefix.setdefault(prefix, []).append((game, graphics))
     kept = []
@@ -58,7 +58,7 @@ def drop_launcher_stubs(candidates):
     return kept
 
 
-def find_games():
+def find_games() -> list[Game]:
     games, windows = [], []
     for pid, _comm, raw in iter_processes():
         args = [a.decode("utf-8", "replace") for a in raw if a]
@@ -93,7 +93,7 @@ def find_games():
     return sorted(games, key=lambda g: (g.name.lower(), g.pid))
 
 
-def running_targets():
+def running_targets() -> list[tuple[Game, indicator.Target | None, str]]:
     """A futó játékok a launcher-bejegyzésükkel: [(Game, target vagy None, prefix)]"""
     out = []
     for game in find_games():

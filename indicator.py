@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import TypedDict, cast
 
 from paths import HEROIC, STATE_DIR, STEAM
 from proc import iter_processes as _processes      # a tesztek ezt cserélik ál-folyamatlistára
@@ -29,9 +30,25 @@ class IndicatorError(Exception):
     pass
 
 
+class Target(TypedDict):
+    """Egy játék launcher-bejegyzése, pl. {"launcher": "steam", "id": "1808500"}."""
+    launcher: str       # "steam" vagy "heroic"
+    id: str             # Steam AppID vagy Heroic appName
+
+
+class StateEntry(Target, total=False):
+    """Egy kérés az állapotfájlban."""
+    name: str
+    var: str            # a kapcsoló változója (VAR vagy OPTISCALER)
+    wanted: bool
+    original: object    # a launcher eredeti beállítása a beírás előtt
+    written: object     # amit a program beírt
+
+
 # Beolvasott fájlok: {(valódi útvonal, fajta): (bélyeg, érték)}. A GUI 3 másodpercenként
 # lekérdezi a kapcsolók állapotát; a több MB-os localconfig.vdf-et ne olvassa újra feleslegesen.
-_CACHE, _CACHE_LOCK = {}, threading.Lock()
+_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], object]] = {}
+_CACHE_LOCK = threading.Lock()
 _RACY_NS = 2_000_000_000
 
 
@@ -115,7 +132,7 @@ HEROIC_ASAR = re.compile(rb"heroic[^/]*/(resources/)?app\.asar\Z", re.IGNORECASE
 HEROIC_DATA = re.compile(rb"--user-data-dir=.*/heroic/?\Z", re.IGNORECASE)
 
 
-def launcher_of(comm, args):
+def launcher_of(comm: str, args: list[bytes]) -> tuple[str | None, bool]:
     """(launcher vagy None, fő folyamat-e) egy folyamatra.
     Heroic: natív csomag, AppImage és Flatpak; az Electron-alfolyamatok (--type=) nem fő folyamatok."""
     if comm in ("steam", "steam.sh"):
@@ -128,7 +145,7 @@ def launcher_of(comm, args):
     return None, False
 
 
-def launcher_pids(launcher, main_only=False):
+def launcher_pids(launcher: str, main_only: bool = False) -> list[int]:
     """A launcher folyamatai (main_only: csak a fő folyamat, amit le kell állítani)."""
     me, pids = os.getpid(), []
     for pid, comm, args in _processes():
@@ -138,7 +155,7 @@ def launcher_pids(launcher, main_only=False):
     return pids
 
 
-def launcher_running(launcher):
+def launcher_running(launcher: str) -> bool:
     return bool(launcher_pids(launcher))
 
 
@@ -149,7 +166,7 @@ def _same_file(a, b):
         return False
 
 
-def find_target(env, exe_path):
+def find_target(env: dict[str, str], exe_path: str) -> Target | None:
     """{'launcher', 'id'} a futó játékhoz, vagy None, ha nem azonosítható egyértelműen."""
     appid, install = env.get("SteamAppId", ""), env.get("STEAM_COMPAT_INSTALL_PATH", "")
     if appid.isdigit() and appid != "0" and "/steamapps/" in install:
@@ -275,7 +292,7 @@ class _Vdf:
     def __init__(self, text):
         self.text, self.found = text, {}
 
-    def locate(self, appid):
+    def locate(self, appid: str) -> tuple[tuple[int, int] | None, int]:
         if appid not in self.found:
             try:
                 self.found[appid] = _steam_locate(self.text, appid)
@@ -338,7 +355,7 @@ def _state_path():
     return STATE_DIR / "indicator.json"
 
 
-def load_state():
+def load_state() -> dict[str, StateEntry]:
     """{kulcs: {launcher, id, name, var, wanted, [original, written]}}"""
     path = _state_path()
     if not path.exists():
@@ -369,34 +386,35 @@ def _save_state(state):
     _write(_state_path(), json.dumps(state, ensure_ascii=False, indent=2), backup=False)
 
 
-def key_of(target, var=VAR):
+def key_of(target: Target, var: str = VAR) -> str:
     base = f"{target['launcher']}:{target['id']}"
     return base if var == VAR else f"{base}:{var}"
 
 
-def is_enabled(target, var=VAR):
+def is_enabled(target: Target, var: str = VAR) -> bool:
     get, _, _, on = BACKENDS[target["launcher"]]
     return on(get(target["id"]), var)
 
 
-def wanted(target, var=VAR):
+def wanted(target: Target, var: str = VAR) -> bool:
     """A kért állapot; ha nincs kérés, a ténylegesen beállított."""
     entry = load_state().get(key_of(target, var))
     return entry["wanted"] if entry else is_enabled(target, var)
 
 
 @_locked
-def request(target, name, enabled, var=VAR):
+def request(target: Target, name: str, enabled: bool, var: str = VAR) -> None:
     get, _, change, _ = BACKENDS[target["launcher"]]
     change(get(target["id"]), enabled, var)                # a hiba most derüljön ki
     state = load_state()
-    entry = state.setdefault(key_of(target, var), {})
-    entry.update(launcher=target["launcher"], id=target["id"], name=name, var=var, wanted=enabled)
+    entry = state.setdefault(key_of(target, var), cast(StateEntry, {}))
+    entry["launcher"], entry["id"], entry["name"] = target["launcher"], target["id"], name
+    entry["var"], entry["wanted"] = var, enabled
     _save_state(state)
 
 
 @_locked
-def apply_pending():
+def apply_pending() -> dict[str, str]:
     """Beírja a függő kéréseket, ahol a launcher nem fut. -> {kulcs: hibaüzenet}"""
     state, errors, running = load_state(), {}, {}
     for key, entry in list(state.items()):
@@ -413,7 +431,7 @@ def apply_pending():
                 if entry["wanted"]:
                     new = change(current, True, var)
                     # Előbb az eredeti érték mentése, hogy megszakadás után is visszaállítható legyen.
-                    entry.update(original=current, written=new)
+                    entry["original"], entry["written"] = current, new
                     _save_state(state)
                 elif "written" in entry and current == entry["written"]:
                     new = entry["original"]                # közben nem nyúltak hozzá

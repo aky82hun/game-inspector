@@ -28,7 +28,7 @@ LAUNCHER_NAMES = {"heroic": "Heroic", "steam": "Steam"}
 SWITCH_VARS = (indicator.OPTISCALER, indicator.VAR)
 
 
-def switch_status(entry, error=None):
+def switch_status(entry: indicator.StateEntry, error: str | None = None) -> str:
     """Egy kapcsoló állapota szövegesen (a launcher beállítását olvassa)."""
     if error:
         return error
@@ -43,31 +43,30 @@ def switch_status(entry, error=None):
             "és hagyd nyitva ezt az ablakot, akkor íródik be.")
 
 
-def poll(restarting, targets, pid):
+def poll(restarting: bool, targets: list[indicator.Target], pid: int | None) -> dict[str, object]:
     """A GUI rendszeres frissítéséhez szükséges összes fájl- és /proc-olvasás egy helyen,
     hogy háttérszálon fusson. targets: a kapcsolósávok játékai, pid: az elemzett játék."""
-    result = {"error": "", "state": {}, "status": {}, "wanted": {}}
+    error, state, status = "", {}, {}
+    wanted: dict[str, bool | str] = {}
     try:
         # Újraindítás közben a háttérszál írja be; a kettő a zár miatt nem futna egyszerre,
         # de így a beírás az újraindítás menetében marad.
         errors = {} if restarting else indicator.apply_pending()
         state = indicator.load_state()
     except (indicator.IndicatorError, OSError) as exc:
-        result["error"] = str(exc)
+        error = str(exc)
     else:
-        result["state"] = state
-        result["status"] = {key: switch_status(entry, errors.get(key)) for key, entry in state.items()}
+        status = {key: switch_status(entry, errors.get(key)) for key, entry in state.items()}
         for target in targets:
             for var in SWITCH_VARS:
                 try:
-                    value = indicator.wanted(target, var)
+                    value: bool | str = indicator.wanted(target, var)
                 except (indicator.IndicatorError, OSError, UnicodeError) as exc:
                     value = str(exc)
-                result["wanted"][indicator.key_of(target, var)] = value
-    result["optiscaler"] = optiscaler_version()
-    result["games"] = discovery.find_games()
-    result["pid"], result["live"] = pid, live_stats(pid) if pid else []
-    return result
+                wanted[indicator.key_of(target, var)] = value
+    return {"error": error, "state": state, "status": status, "wanted": wanted,
+            "optiscaler": optiscaler_version(), "games": discovery.find_games(),
+            "pid": pid, "live": live_stats(pid) if pid else []}
 
 
 class ModuleFilter(QSortFilterProxyModel):
@@ -638,7 +637,7 @@ class Window(QMainWindow):
                 QMessageBox.warning(self, "Mentési hiba", str(exc))
 
 
-def run_gui(screenshot=None):
+def run_gui(screenshot: str | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Game Inspector")
     window = Window()

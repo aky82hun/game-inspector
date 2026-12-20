@@ -5,7 +5,7 @@ import re
 # Ismert modulok: (regex a kisbetűs fájlnévre, kategória, megnevezés)
 UPSCALER, FRAMEGEN = "Felskálázó", "Frame generation"
 GRAPHICS, OVERLAY, SYSTEM = "Grafikai API", "Overlay / mod", "Rendszer"
-KNOWN = [
+_KNOWN_SOURCE = [
     (r"amdxcffx64\.dll", UPSCALER, "AMD FSR 4 driver DLL"),
     (r"amd_fidelityfx_upscaler_.*\.dll", UPSCALER, "AMD FSR felskálázó"),
     (r"amd_fidelityfx_framegeneration_.*\.dll", FRAMEGEN, "AMD FSR frame generation"),
@@ -51,7 +51,7 @@ KNOWN = [
     (r"bink2w64\.dll", "Videó", "Bink Video"),
     (r"unityplayer\.(dll|so)", "Motor", "Unity"),
 ]
-KNOWN = [(re.compile(p + r"\Z", re.I), category, label) for p, category, label in KNOWN]
+KNOWN = [(re.compile(p + r"\Z", re.I), category, label) for p, category, label in _KNOWN_SOURCE]
 
 ENV_PREFIXES = (
     "PROTON", "WINE", "DXVK", "VKD3D", "MESA", "RADV", "AMD_", "ACO_", "VK_",
@@ -80,7 +80,7 @@ UPSCALER_DLLS = {
 }
 
 
-def is_dll(kind, name):
+def is_dll(kind: str, name: str) -> bool:
     """Illeszkedik-e a fájlnév az UPSCALER_DLLS adott fajtájára."""
     return re.match(UPSCALER_DLLS[kind], name, re.I) is not None
 

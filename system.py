@@ -11,7 +11,7 @@ from proc import read_text
 
 
 @lru_cache(maxsize=1)
-def gpu_names():
+def gpu_names() -> list[str]:
     try:
         out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5, check=False).stdout
     except (OSError, subprocess.SubprocessError):
@@ -21,7 +21,7 @@ def gpu_names():
 
 
 @lru_cache(maxsize=1)
-def mesa_version():
+def mesa_version() -> str:
     try:
         out = subprocess.run(["pacman", "-Q", "mesa"], capture_output=True, text=True,
                              timeout=5, check=False).stdout.split()
@@ -30,11 +30,11 @@ def mesa_version():
         return ""
 
 
-def fmt_bytes(n):
+def fmt_bytes(n: float) -> str:
     return f"{n / 2**30:.1f} GiB" if n >= 2**30 else f"{n / 2**20:.0f} MiB"
 
 
-def process_vram(pid):
+def process_vram(pid: int) -> int:
     clients = {}
     try:
         fds = os.listdir(f"/proc/{pid}/fdinfo")
@@ -56,7 +56,7 @@ def process_vram(pid):
     return sum(clients.values())
 
 
-def live_stats(pid):
+def live_stats(pid: int) -> list[tuple[str, str]] | None:
     """Gyorsan változó adatok; None, ha a folyamat már nem fut."""
     status = read_text(f"/proc/{pid}/status")
     stat = read_text(f"/proc/{pid}/stat")

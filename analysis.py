@@ -4,9 +4,11 @@ import contextlib
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import TypedDict
 
 import indicator
 from catalog import (
@@ -14,10 +16,19 @@ from catalog import (
     SYSTEM, UPSCALER, is_dll,
 )
 from discovery import Game
+from indicator import Target
 from paths import OPTISCALER_MANIFEST
 from pe import embedded_fsr, pe_info, scan_file
 from proc import cmdline, environ, local_path, mapped_files, read_bytes, read_text
 from system import gpu_names, live_stats, mesa_version
+
+
+class SwitchInfo(TypedDict):
+    """A kapcsolók állapota egy játékhoz (lásd switch_info)."""
+    blocked: dict[str, str | None]   # változó: miért nem kapcsolható, vagy None
+    opti: str                        # rövid értékelés az OptiScalerről
+    warning: str                     # megerősítést kérő figyelmeztetés
+    hint: str                        # tájékoztatás
 
 
 @dataclass
@@ -34,15 +45,15 @@ class Module:
 @dataclass
 class Report:
     game: Game
-    verdict: list = field(default_factory=list)    # (szint, szöveg): ok/warn/info
-    sections: list = field(default_factory=list)   # (cím, [(kulcs, érték)])
-    modules: list = field(default_factory=list)
-    env: list = field(default_factory=list)
-    target: dict | None = None      # launcher-bejegyzés a kapcsolókhoz
-    switches: dict = field(default_factory=dict)   # lásd switch_info()
+    verdict: list[tuple[str, str]] = field(default_factory=list)    # (szint, szöveg): ok/warn/info
+    sections: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)   # (cím, sorok)
+    modules: list[Module] = field(default_factory=list)
+    env: list[tuple[str, str]] = field(default_factory=list)
+    target: Target | None = None    # launcher-bejegyzés a kapcsolókhoz
+    switches: SwitchInfo | dict[str, object] = field(default_factory=dict)   # elemzés előtt üres
 
 
-def mask_args(args):
+def mask_args(args: list[str]) -> str:
     out, hide_next = [], False
     for arg in args:
         key, sep, _ = arg.partition("=")
@@ -58,7 +69,7 @@ def mask_args(args):
     return " ".join(out)
 
 
-def module_origin(path, prefix, proton, root):
+def module_origin(path: str, prefix: str, proton: str, root: str) -> str:
     path_l = path.lower()
     if proton and path.startswith(proton):
         return "Proton"
@@ -72,7 +83,7 @@ def module_origin(path, prefix, proton, root):
     return "Egyéb"
 
 
-def game_root(exe_path, env):
+def game_root(exe_path: str, env: dict[str, str]) -> str:
     """A játék telepítési gyökere a futtatható fájl valódi útvonalából."""
     if not exe_path:
         return ""
@@ -88,7 +99,7 @@ def game_root(exe_path, env):
     return directory
 
 
-def classify(module, info):
+def classify(module: Module, info: dict[str, str]) -> None:
     for regex, category, label in KNOWN:
         if regex.match(module.name):
             module.category, module.label = category, label
@@ -104,7 +115,7 @@ def classify(module, info):
         module.category = "Játék" if module.origin == "Játék" else SYSTEM
 
 
-def load_modules(pid, prefix, proton, root):
+def load_modules(pid: int, prefix: str, proton: str, root: str) -> list[Module]:
     modules = []
     for path in mapped_files(pid):
         name = os.path.basename(path)
@@ -124,12 +135,12 @@ def load_modules(pid, prefix, proton, root):
     return modules
 
 
-def fsr_version(pid, module):
+def fsr_version(pid: int, module: Module) -> tuple[str, bool]:
     """(verzió, becsült-e) egy AMD FSR DLL-hez."""
     return fsr_file_version(module.name, local_path(pid, module.path), module.version)
 
 
-def fsr_file_version(name, path, version):
+def fsr_file_version(name: str, path: str, version: str) -> tuple[str, bool]:
     name = name.lower()
     if name == "amdxcffx64.dll":
         return embedded_fsr(path, 4), True
@@ -138,9 +149,10 @@ def fsr_file_version(name, path, version):
     return ".".join(version.split(".")[:3]), False
 
 
-def find_upscalers(root, max_dirs=20000):
+def find_upscalers(root: str, max_dirs: int = 20000) -> tuple[list[Module], bool, list[str]]:
     """(a mappában lévő felskálázó DLL-ek, végigért-e a keresés, talált anti-cheat rendszerek)"""
-    found, anticheat = [], set()
+    found: list[Module] = []
+    anticheat: set[str] = set()
     if not root or root.count("/") < 2:
         return found, True, []
     complete = True
@@ -166,7 +178,7 @@ def find_upscalers(root, max_dirs=20000):
     return found, complete, sorted(anticheat)
 
 
-def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
+def embedded_upscalers(root: str, min_exe: int = 30 * 2**20, max_depth: int = 5) -> list[str]:
     """A játékba fordított FSR 2/3 (DLL nélkül): ["FSR 3 (Unity-port)", ...].
     Csak a valószínű fájlokat olvassa: Unity metaadat és felügyelt DLL-ek, nagy exe-k."""
     if not root or root.count("/") < 2:
@@ -199,14 +211,14 @@ def embedded_upscalers(root, min_exe=30 * 2**20, max_depth=5):
 
 
 @lru_cache(maxsize=32)
-def proton_features(proton_dir):
+def proton_features(proton_dir: str) -> frozenset[str]:
     """Mely kapcsolókat ismeri ez a Proton (a szkriptjéből)."""
     script = read_bytes(os.path.join(proton_dir, "proton")) if proton_dir else b""
     return frozenset(var for var in indicator.LABELS if var.encode() in script)
 
 
 @lru_cache(maxsize=1)
-def optiscaler_version():
+def optiscaler_version() -> str:
     """A Proton által legutóbb letöltött OptiScaler-lista legújabb verziója."""
     try:
         items = json.loads(OPTISCALER_MANIFEST.read_text(encoding="utf-8")).get("optiscaler", [])
@@ -254,7 +266,8 @@ def _opti_summary(blocked, target, anticheat, inputs, embedded):
     return "Nincs látható bemenet"
 
 
-def switch_info(proton_dir, target, modules, anticheat, embedded=()):
+def switch_info(proton_dir: str, target: Target | None, modules: list[Module], anticheat: list[str],
+                embedded: Sequence[str] = ()) -> SwitchInfo:
     """A kapcsolók állapota egy játékhoz:
     blocked: {változó: miért nem kapcsolható vagy None}, opti: rövid értékelés,
     warning: megerősítést kérő figyelmeztetés, hint: tájékoztatás."""
@@ -269,7 +282,7 @@ def switch_info(proton_dir, target, modules, anticheat, embedded=()):
             "warning": warning, "hint": _switch_hint(inputs, embedded)}
 
 
-def graphics_api(names, proton_dir):
+def graphics_api(names: set[str], proton_dir: str) -> str:
     def layer(folder, title):
         for base in ("files/lib/wine", "files/lib64/wine", "dist/lib64/wine"):
             text = read_text(Path(proton_dir) / base / folder / "version") if proton_dir else ""
@@ -290,7 +303,7 @@ def graphics_api(names, proton_dir):
     return "Nem állapítható meg"
 
 
-def detect_engine(names, exe_local, exe_path):
+def detect_engine(names: set[str], exe_local: str, exe_path: str) -> str:
     if "unityplayer.dll" in names or "unityplayer.so" in names:
         return "Unity"
     if re.search(r"/Binaries/(Win64|WinGDK|Linux)/", exe_path, re.I):
@@ -343,7 +356,7 @@ def _setting_value(key, value):
     return {"true": "Be", "false": "Ki"}.get(value.lower(), value)
 
 
-def game_settings(prefix):
+def game_settings(prefix: str) -> list[tuple[str, str]]:
     """Unreal GameUserSettings.ini: a legfrissebben módosított a prefixben."""
     path = _newest_settings_file(prefix)
     if not path:
@@ -363,7 +376,7 @@ def game_settings(prefix):
     return rows
 
 
-def float_or(text, default):
+def float_or(text: str, default: float) -> float:
     try:
         return float(text)
     except ValueError:
@@ -445,7 +458,7 @@ def _verdict_others(out, mods, upscalers, optiscaler):
                             "vagy TAAU DLL-ből nem látszik."))
 
 
-def build_verdict(report, pid, env, fsr4_gpu):
+def build_verdict(report: Report, pid: int, env: dict[str, str], fsr4_gpu: bool) -> None:
     upscalers = [m for m in report.modules if m.category == UPSCALER]
     optiscaler = _verdict_fsr(report.verdict, pid, report.modules, env, fsr4_gpu)
     _verdict_others(report.verdict, report.modules, upscalers, optiscaler)
@@ -548,7 +561,7 @@ def _note_embedded(report, embedded, modules):
                                                  "Nincs ismert felskálázó DLL"))]
 
 
-def analyze(game):
+def analyze(game: Game) -> Report:
     pid = game.pid
     env = environ(pid)
     if not mapped_files(pid):
@@ -593,7 +606,7 @@ def analyze(game):
     return report
 
 
-def report_text(report, all_modules=False):
+def report_text(report: Report, all_modules: bool = False) -> str:
     lines = [report.game.name, "=" * len(report.game.name), ""]
     marks = {"ok": "[OK]", "warn": "[!]", "info": "[i]"}
     lines += [f"{marks[level]} {text}" for level, text in report.verdict]

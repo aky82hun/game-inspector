@@ -37,9 +37,9 @@ def _json(path):
     return data if isinstance(data, dict) else {}
 
 
-def steam_tool_dirs():
+def steam_tool_dirs() -> dict[str, str]:
     """Steam-kompatibilitási eszköz belső neve -> mappája (a Valve saját Protonjai nélkül)."""
-    tools = {}
+    tools: dict[str, str] = {}
     for base in (STEAM / "compatibilitytools.d", *SYSTEM_TOOL_DIRS):
         for vdf in sorted(base.glob("*/compatibilitytool.vdf")):
             match = re.search(r'"compat_tools"\s*\{\s*"([^"]+)"', _text(vdf))
@@ -49,7 +49,7 @@ def steam_tool_dirs():
     return tools
 
 
-def steam_games():
+def steam_games() -> list[Installed]:
     config = _text(STEAM / "config/config.vdf")
     start = config.find('"CompatToolMapping"')
     tools = dict(re.findall(r'"(\d+)"\s*\{\s*"name"\s+"([^"]*)"', config[start:])) if start >= 0 else {}
@@ -72,7 +72,7 @@ def steam_games():
     return list(games.values())
 
 
-def heroic_games():
+def heroic_games() -> list[Installed]:
     default = _json(HEROIC / "config.json").get("defaultSettings", {}).get("wineVersion") or {}
 
     def proton(app):
@@ -108,5 +108,5 @@ def heroic_games():
     return games
 
 
-def installed_games():
+def installed_games() -> list[Installed]:
     return sorted(steam_games() + heroic_games(), key=lambda g: g.name.lower())

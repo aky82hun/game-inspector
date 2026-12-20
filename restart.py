@@ -7,7 +7,9 @@ import os
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import quote
 
 import indicator
@@ -20,7 +22,18 @@ class RestartError(Exception):
     pass
 
 
-def alive(pid):
+class _Game(TypedDict):
+    pid: int
+    exe: str            # ahogy a folyamat látja (a PID-újrahasznosítás ellen)
+    prefix: str
+
+
+class RunningGame(_Game, total=False):
+    """A leállítandó játék."""
+    name: str
+
+
+def alive(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
@@ -38,7 +51,7 @@ def _wait(check, timeout):
     return check()
 
 
-def launcher_pids(launcher, main_only=False):
+def launcher_pids(launcher: str, main_only: bool = False) -> list[int]:
     # Ugyanaz a felismerés, mint a beírás előtti ellenőrzésnél (indicator.launcher_running).
     return indicator.launcher_pids(launcher, main_only)
 
@@ -50,7 +63,7 @@ def _prefix_root(path):
     return os.path.dirname(path) if os.path.basename(path) == "pfx" else path
 
 
-def prefix_pids(prefix):
+def prefix_pids(prefix: str) -> list[int]:
     """A prefixben futó folyamatok (játék, wineserver, Proton-indító).
     Csak a prefix maga vagy alkönyvtára egyezik; a szülőkönyvtár nem."""
     prefix, out = _prefix_root(prefix), []
@@ -75,7 +88,7 @@ def _signal(pids, sig):
             os.kill(pid, sig)
 
 
-def stop_game(game, grace=10, settle=20):
+def stop_game(game: RunningGame, grace: float = 10, settle: float = 20) -> None:
     """A játék leállítása, majd a prefix kiürülésének kivárása (szükség esetén kényszerítve)."""
     pid = game["pid"]
     try:
@@ -97,7 +110,7 @@ def stop_game(game, grace=10, settle=20):
         raise RestartError("A játék nem állt le.")
 
 
-def close_launcher(launcher, timeout=60):
+def close_launcher(launcher: str, timeout: float = 60) -> None:
     if launcher == "steam":
         subprocess.run(["steam", "-shutdown"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=30, check=False)
@@ -107,7 +120,7 @@ def close_launcher(launcher, timeout=60):
         raise RestartError(f"A {NAMES[launcher]} nem zárult be {timeout} másodperc alatt.")
 
 
-def heroic_runner(app):
+def heroic_runner(app: str) -> str:
     home = indicator.HEROIC
     sources = [("sideload", home / "sideload_apps/library.json", "games", "app_name"),
                ("gog", home / "gog_store/installed.json", "installed", "appName")]
@@ -127,7 +140,7 @@ def heroic_runner(app):
     return ""
 
 
-def start(launcher, game_id=None):
+def start(launcher: str, game_id: str | None = None) -> None:
     """A launcher indítása, és ha meg van adva, a játéké is."""
     if launcher == "steam":
         command = ["steam"] + ([f"steam://rungameid/{game_id}"] if game_id else [])
@@ -141,7 +154,7 @@ def start(launcher, game_id=None):
                      stderr=subprocess.DEVNULL, start_new_session=True, cwd=Path.home())
 
 
-def run(target, game, progress):
+def run(target: indicator.Target, game: RunningGame | None, progress: Callable[[str], None]) -> None:
     """game: {"pid", "exe", "prefix", "name"} ha a játék fut, különben None."""
     launcher = target["launcher"]
     wanted = {e["var"]: e["wanted"] for e in indicator.load_state().values()

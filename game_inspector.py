@@ -36,12 +36,12 @@ __all__ = [
 ]
 
 
-def run_gui(screenshot=None):
+def run_gui(screenshot: str | None = None) -> int:
     import gui                                    # a PySide6 csak a felülethez kell
     return gui.run_gui(screenshot)
 
 
-def print_installed(as_json):
+def print_installed(as_json: bool) -> None:
     reports = scan_installed()
     if as_json:
         print(json.dumps([asdict(r) for r in reports], ensure_ascii=False, indent=2))
@@ -56,7 +56,7 @@ def print_installed(as_json):
             print(f"    Beépített: {', '.join(r.embedded)}")
 
 
-def pick_game(games, pid, first):
+def pick_game(games: list[Game], pid: int | None, first: bool) -> Game | None:
     """A kért játék; --pid esetén fel nem ismert folyamat is (kézzel megadva)."""
     game = next((g for g in games if first or g.pid == pid), None)
     if not game and pid:
@@ -66,7 +66,7 @@ def pick_game(games, pid, first):
     return game
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Futó játékok betöltött DLL-jei és beállításai")
     parser.add_argument("--list", action="store_true", help="futó játékok listája")
     parser.add_argument("--pid", type=int, help="jelentés erről a folyamatról")
@@ -85,8 +85,8 @@ def main():
         return run_gui(args.screenshot)
     games = find_games()
     if args.list:
-        for game in games:
-            print(f"{game.pid}\t{game.kind}\t{game.name}\t{game.exe}")
+        for listed in games:
+            print(f"{listed.pid}\t{listed.kind}\t{listed.name}\t{listed.exe}")
         return 0 if games else 1
     game = pick_game(games, args.pid, args.first)
     if not game:
