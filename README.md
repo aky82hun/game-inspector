@@ -59,3 +59,7 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
 ```sh
 python3 -m unittest
 ```
+
+## Licenc
+
+[MIT](LICENSE)
