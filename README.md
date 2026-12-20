@@ -8,16 +8,20 @@ használ egy Protonnal vagy Wine-nal futó játék.
 ## Mit tud?
 
 - **Futó játékok:** betöltött DLL-ek verzióval és forrással, grafikai API, motor, Proton-verzió,
-  környezeti változók, FSR 4 upgrade felismerése.
+  környezeti változók. Felismeri az FSR 4 upgrade-et, az OptiScalert és a vele érkező FSR-verziót,
+  a játékba fordított FSR 2/3-at, valamint az anti-cheatet.
 - **Teljesítmény:** GPU- és CPU-terhelés, VRAM, hőmérséklet, fogyasztás és memória grafikonon,
   CSV-mentéssel.
-- **Telepített játékok:** a Steam és a Heroic játékaiban található felskálázó DLL-ek és a beállított Proton.
+- **Telepített játékok:** a Steam és a Heroic játékainak felskálázói (DLL-ek és játékba fordított
+  FSR 2/3), a beállított Proton, az FSR 4-es cserélhetőség, az OptiScaler-alkalmasság és az anti-cheat.
 - **Kapcsolók játékonként** (Steam, Heroic), a futó és a telepített játékoknál is:
   - **FSR 4 jelző** (`PROTON_FSR4_INDICATOR=1`): vízjel, ha az FSR 4 ténylegesen fut.
   - **OptiScaler** (`PROTON_USE_OPTISCALER=1`): a Proton induláskor letölti a legújabb OptiScalert,
     ellenőrzi, és a játék prefixébe teszi (a játék mappájába nem ír). Játék közben az Insert
-    billentyűvel nyílik a menüje, ahol az FSR is beállítható. Akkor ér valamit, ha a játék DLSS-t,
-    XeSS-t vagy FSR-t kínál. Anti-cheattel rendelkező játéknál a program figyelmeztet.
+    billentyűvel nyílik a menüje, ahol az FSR (FSR 4-es kártyán FSR 4 is) beállítható. Akkor ér
+    valamit, ha a játék DLSS-t, XeSS-t vagy DLL-ként szállított FSR-t kínál: a játékba fordított
+    FSR-t nem cseréli, ilyenkor a játék menüjében a DLSS-t vagy a XeSS-t kell választani.
+    Anti-cheattel rendelkező játéknál a program bekapcsolás előtt rákérdez.
 
   Mindkettőhöz Proton-CachyOS vagy GE-Proton kell.
 
@@ -57,6 +61,29 @@ cd game-inspector
 ./game_inspector.py
 ```
 
+## Indítás menüből
+
+A repó mappájában egyszer futtasd le ezt, és a Game Inspector megjelenik az alkalmazásmenüben
+(KDE, GNOME és a többi asztali környezet is ezt a szabványos helyet olvassa):
+
+```sh
+mkdir -p ~/.local/share/applications
+cat > ~/.local/share/applications/game-inspector.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Game Inspector
+Comment=Futó és telepített játékok felskálázói, OptiScaler és FSR 4 kapcsolók
+Exec=$PWD/game_inspector.py
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=dll;fsr;dlss;xess;proton;optiscaler;
+EOF
+```
+
+A menüben keress rá: **Game Inspector**. Innen a tálcára vagy az asztalra is kitűzheted.
+Ha később áthelyezed a repó mappáját, futtasd le újra az új helyről.
+
 ## Parancssor
 
 | Parancs | Eredmény |
@@ -72,11 +99,15 @@ A jelentéshez `--all` (rendszer-DLL-ek is) vagy `--json`, a telepítettek list�
 ## Jó tudni
 
 - A betöltött DLL azt mutatja, mi érhető el, nem azt, hogy a játék menüjében mi van kiválasztva.
-- A játékba fordított felskálázó (például FSR 2 vagy TSR) nem látszik, mert nincs külön DLL-je.
-- A futó játékhoz a program nem nyúl hozzá. Egyedül a kapcsolók írnak fájlba: a Steam indítási
-  opcióiba vagy a Heroic játékonkénti környezeti változói közé, csak akkor, amikor a launcher nem
-  fut. Előtte mentést készít ide: `~/.local/state/game-inspector/backups`. Kikapcsoláskor az
-  eredeti beállítás áll vissza.
+  Hogy az FSR 4 ténylegesen fut-e, azt az FSR 4 jelző vízjele mutatja meg.
+- A játékba fordított FSR 2/3-at a program a Unity-játékok metaadataiban és a nagy exe-kben
+  keresi, ezért a telepített játékok átnézése néhány másodpercig tart. Más beépített
+  felskálázó (például az Unreal TSR-je, a TAAU vagy az FSR 1) nem látszik.
+- A program a játékok fájljait csak olvassa. A kapcsolók a Steam indítási opcióiba vagy a Heroic
+  játékonkénti környezeti változói közé írnak, csak akkor, amikor a launcher nem fut. Előtte
+  mentést készít ide: `~/.local/state/game-inspector/backups`. Kikapcsoláskor az eredeti
+  beállítás áll vissza.
+- A futó játékot és a launchert csak az azonnali érvényesítés állítja le, és csak a jóváhagyásod után.
 - Az OptiScaler online, anti-cheattel védett játékban kitiltást okozhat.
 - A mentett jelentés tartalmazza a mappák útvonalát, így a felhasználónevedet is. Megosztás előtt nézd át.
 
