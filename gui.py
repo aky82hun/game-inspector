@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer, Signal
-from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtGui import QIcon, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSplitter,
@@ -640,6 +640,10 @@ class Window(QMainWindow):
 def run_gui() -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Game Inspector")
+    # Waylanden a dokk/tálca ezzel a névvel találja meg a .desktop fájlt és annak ikonját.
+    app.setDesktopFileName("game-inspector")
+    bundled = Path(__file__).resolve().parent / "icons" / "game-inspector.svg"
+    app.setWindowIcon(QIcon.fromTheme("game-inspector", QIcon(str(bundled))))
     window = Window()
     window.show()
     return app.exec()

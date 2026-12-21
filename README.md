@@ -76,14 +76,17 @@ A repó mappájában egyszer futtasd le ezt, és a Game Inspector megjelenik az 
 (KDE, GNOME és a többi asztali környezet is ezt a szabványos helyet olvassa):
 
 ```sh
-mkdir -p ~/.local/share/applications
+mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
+cp icons/game-inspector.svg ~/.local/share/icons/hicolor/scalable/apps/
+# ha van régi ikon-gyorsítótár, frissíteni kell, különben az új ikon nem látszik
+[ -f ~/.local/share/icons/hicolor/icon-theme.cache ] && gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 cat > ~/.local/share/applications/game-inspector.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=Game Inspector
 Comment=Futó és telepített játékok felskálázói, OptiScaler és FSR 4 kapcsolók
 Exec=$PWD/game_inspector.py
-Icon=applications-games
+Icon=game-inspector
 Terminal=false
 Categories=Game;
 Keywords=dll;fsr;dlss;xess;proton;optiscaler;
