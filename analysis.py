@@ -459,6 +459,12 @@ def _verdict_others(out, mods, upscalers, optiscaler):
 
 
 def build_verdict(report: Report, pid: int, env: dict[str, str], fsr4_gpu: bool) -> None:
+    if report.game.kind == "Natív" and not any(m.name.lower().endswith(".dll") for m in report.modules):
+        # Natív Linux-játék: nincs DLL, a Proton FSR 4-cseréje és az OptiScaler nem értelmezhető.
+        report.verdict.append(("info", "Natív Linux-játék (nem Proton/Wine alatt fut). A Proton "
+                                       "FSR 4-cseréje és az OptiScaler itt nem használható; a "
+                                       "felskálázó, ha van, a játékba van fordítva."))
+        return
     upscalers = [m for m in report.modules if m.category == UPSCALER]
     optiscaler = _verdict_fsr(report.verdict, pid, report.modules, env, fsr4_gpu)
     _verdict_others(report.verdict, report.modules, upscalers, optiscaler)

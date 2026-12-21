@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import analysis
+import discovery
 import game_inspector as gi
 import library
 import perf
@@ -96,6 +97,39 @@ class EmbeddedTests(unittest.TestCase):
             info = gi.switch_info("", {"launcher": "steam", "id": "1"},
                                   [gi.Module("nvngx_dlss.dll", "")], [], ["FSR 3 (Unity-port)"])
             self.assertIn("DLSS", info["hint"])
+
+
+class NativeGameTests(unittest.TestCase):
+    def test_launcherless_native_game_is_found(self):
+        """Launcher nélkül indított natív játék (pl. PengVIn): a sok VRAM-ot foglaló program
+        látszik, a launchere, a böngésző és az Electron-segédfolyamat nem."""
+        game_exe = "/home/u/.local/share/PengVIn/versions/bd66bedcb0c3-e2a33b7c/pengvin"
+        procs = {  # pid: (args, exe, betöltött könyvtár, VRAM)
+            10: ([game_exe, "title"], game_exe, "/usr/lib/libvulkan.so.1", 10 << 30),
+            11: ([game_exe, "gui"], game_exe, "/usr/lib/libEGL.so.1", 80 << 20),
+            12: (["/home/u/.config/discord/Discord", "--type=gpu-process"],
+                 "/home/u/.config/discord/Discord", "/usr/lib/libEGL.so.1", 2 << 30),
+            13: (["/opt/vivaldi/vivaldi-bin"], "/opt/vivaldi/vivaldi-bin", "/usr/lib/libEGL.so.1",
+                 2 << 30),
+            14: (["/usr/bin/plasmashell"], "/usr/bin/plasmashell", "/usr/lib/libGL.so.1", 1 << 30),
+        }
+        with mock.patch.object(discovery, "iter_processes",
+                               lambda: [(pid, "x", [a.encode() for a in p[0]])
+                                        for pid, p in procs.items()]), \
+             mock.patch.object(discovery, "environ", lambda pid: {}), \
+             mock.patch.object(discovery.os, "readlink", lambda path: procs[int(path.split("/")[2])][1]), \
+             mock.patch.object(discovery, "mapped_files", lambda pid: [procs[pid][2]]), \
+             mock.patch.object(discovery, "process_vram", lambda pid: procs[pid][3]):
+            games = discovery.find_games()
+        self.assertEqual([(g.pid, g.name, g.kind) for g in games], [(10, "PengVIn", "Natív")])
+
+    def test_native_verdict_has_no_proton_warnings(self):
+        report = gi.Report(gi.Game(1, "PengVIn", "/x/pengvin", "Natív"))
+        gi.build_verdict(report, os.getpid(), {"PROTON_FSR4_UPGRADE": "1"}, True)
+        self.assertEqual(len(report.verdict), 1)
+        self.assertIn("Natív Linux-játék", report.verdict[0][1])
+        self.assertEqual(discovery.name_from_path("/opt/Pengo/versions/0123abcd4567-89abcdef/pengo"),
+                         "Pengo")
 
 
 class VerdictTests(unittest.TestCase):

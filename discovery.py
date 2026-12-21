@@ -8,6 +8,13 @@ from pathlib import Path
 import indicator
 from catalog import GRAPHICS_DLL, IGNORED_EXE, WIN_EXE
 from proc import environ, iter_processes, mapped_files, read_text
+from system import process_vram
+
+# Launcher nélkül indított natív játék: ennyi VRAM felett játéknak számít (a böngésző, a
+# Discord vagy a terminál jóval kevesebbet foglal).
+NATIVE_VRAM = 512 << 20
+# Verziómappa, pl. versions/bd66bedcb0c3-e2a33b7c: nem a játék neve.
+HASH_DIR = re.compile(r"[0-9a-f]{8,}([-_.][0-9a-f]{6,})*", re.I)
 
 
 @dataclass
@@ -38,9 +45,10 @@ def name_from_path(exe: str) -> str:
         i = lower.index("binaries")
         if i >= 2:
             return parts[i - 2]
-    generic = {"bin", "x64", "win64", "game", "binaries", "retail", "bin64"}
+    generic = {"bin", "x64", "win64", "game", "binaries", "retail", "bin64", "versions", "current",
+               "release", "target", "build"}
     for part in reversed(parts[:-1]):
-        if part.lower() not in generic and not part.endswith(":"):
+        if part.lower() not in generic and not part.endswith(":") and not HASH_DIR.fullmatch(part):
             return part
     return parts[-1] if parts else exe
 
@@ -78,7 +86,10 @@ def find_games() -> list[Game]:
             continue
         env = environ(pid)
         appid = env.get("SteamAppId", "0")
-        if appid in ("", "0") and "HEROIC_APP_NAME" not in env:
+        launched = appid not in ("", "0") or "HEROIC_APP_NAME" in env
+        # Launcher nélkül: csak a rendszeren kívül telepített, sok VRAM-ot foglaló program
+        # (az Electron/Chromium segédfolyamatai --type= kapcsolót kapnak).
+        if not launched and any(a.startswith("--type=") for a in args):
             continue
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
@@ -87,7 +98,10 @@ def find_games() -> list[Game]:
         if re.match(r"^(/run/host)?/(usr|bin|lib)", exe) or re.search(
                 r"pressure-vessel|compatibilitytools|/Proton|ubuntu12_|steamrt|/heroic", exe):
             continue
-        if any(re.search(r"/lib(vulkan|GL|GLX|EGL)\.so", p) for p in mapped_files(pid)):
+        if not launched and re.match(r"^/(opt|app|snap|nix)/", exe):
+            continue
+        if any(re.search(r"/lib(vulkan|GL|GLX|EGL)\.so", p) for p in mapped_files(pid)) and (
+                launched or process_vram(pid) >= NATIVE_VRAM):
             games.append(Game(pid, steam_name(env) or name_from_path(exe), exe, "Natív"))
     games += drop_launcher_stubs(windows)
     return sorted(games, key=lambda g: (g.name.lower(), g.pid))
