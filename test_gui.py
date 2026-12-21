@@ -18,6 +18,8 @@ import indicator
 try:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
+
+    import gui
 except ImportError:                                  # a parancssori mód PySide6 nélkül is megy
     QApplication = None
 
@@ -34,6 +36,9 @@ class TickTest(unittest.TestCase):
             patch = mock.patch.object(indicator, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        patch = mock.patch.object(gui, "CONFIG_DIR", root / "config")   # ablakméret
+        patch.start()
+        self.addCleanup(patch.stop)
         (root / "heroic/GamesConfig").mkdir(parents=True)
         (root / "heroic/config.json").write_text(json.dumps({"defaultSettings": {}}))
         (root / "heroic/GamesConfig/g.json").write_text(json.dumps({"g": {}}))
@@ -46,6 +51,34 @@ class TickTest(unittest.TestCase):
             app.processEvents()
             time.sleep(0.01)
         self.assertTrue(condition(), "időtúllépés")
+
+    def test_columns_fit_and_size_is_remembered(self):
+        from PySide6.QtGui import QStandardItem, QStandardItemModel
+        app = QApplication.instance() or QApplication([])
+        model = QStandardItemModel(0, 3)
+        model.appendRow([QStandardItem("Resonance A Plague Tale Legacy"), QStandardItem("x" * 300),
+                         QStandardItem("/mnt/games/Heroic/Resonance A Plague Tale Legacy")])
+        table = gui.Window.make_table(model)
+        need = gui.fit_columns(table, cap=420, last=True)
+        header = table.horizontalHeader()
+        self.assertGreaterEqual(header.sectionSize(0), table.sizeHintForColumn(0))   # nincs „…”
+        self.assertEqual(header.sectionSize(1), 420)                                  # felső korlát
+        self.assertGreater(need, header.sectionSize(0) + 420 + table.sizeHintForColumn(2) - 1)
+
+        with mock.patch.object(gui.Window, "tick"):
+            window = gui.Window()
+            window.resize(700, 500)
+            window.close()
+            self.assertTrue((self.root / "config/gui.ini").exists())
+            again = gui.Window()
+            self.assertEqual((again.width(), again.height()), (700, 500))
+            again.widen(5000)                       # a képernyőnél nem lesz szélesebb
+            self.assertTrue(again.widened)
+            width = again.width()
+            again.widen(100)                        # csak egyszer szélesít
+            self.assertEqual(again.width(), width)
+            again.close()
+        app.processEvents()
 
     def test_tick_reads_nothing_on_gui_thread(self):
         """H3: a 3 másodperces frissítés GUI-szálon futó része nem olvas a /proc-ból és a

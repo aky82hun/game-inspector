@@ -7,7 +7,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtCore import QSettings, QSortFilterProxyModel, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -21,6 +21,7 @@ import restart
 from analysis import SYSTEM, analyze, optiscaler_version, report_text
 import discovery
 from installed import INSTALLED_COLUMNS, scan_installed
+from paths import CONFIG_DIR
 from system import live_stats, process_vram
 
 
@@ -41,6 +42,28 @@ def switch_status(entry: indicator.StateEntry, error: str | None = None) -> str:
         return f"beállítva ({name}), a következő indítástól érvényes."
     return (f"függőben: lépj ki teljesen a {name} programból (a tálcáról is), "
             "és hagyd nyitva ezt az ablakot, akkor íródik be.")
+
+
+def settings() -> QSettings:
+    """Az ablak méretének helye: ~/.config/game-inspector/gui.ini."""
+    return QSettings(str(CONFIG_DIR / "gui.ini"), QSettings.Format.IniFormat)
+
+
+def fit_columns(table: QTableView, cap: int = 420, last: bool = False) -> int:
+    """Az oszlopokat a tartalmukhoz igazítja (legfeljebb cap pixelre); a teljes kívánt
+    szélességet adja vissza. Az utolsó oszlop kitölti a maradékot; last=True esetén az is
+    beleszámít a kívánt szélességbe."""
+    header = table.horizontalHeader()
+    table.resizeColumnsToContents()
+    need = 0
+    for column in range(header.count()):
+        width = min(header.sectionSize(column), cap)
+        if column < header.count() - 1:
+            header.resizeSection(column, width)
+            need += width
+        elif last:
+            need += max(table.sizeHintForColumn(column), header.sectionSizeHint(column))
+    return need + 2 * table.frameWidth() + table.verticalScrollBar().sizeHint().width()
 
 
 def poll(restarting: bool, targets: list[indicator.Target], pid: int | None) -> dict[str, object]:
@@ -182,7 +205,10 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Game Inspector")
-        self.resize(1250, 800)
+        geometry = settings().value("geometry")
+        if geometry is None or not self.restoreGeometry(geometry):
+            self.resize(1250, 800)
+        self.widened = False                     # a telepített lista egyszer szélesítheti az ablakot
         self.report, self.request, self.busy = None, 0, False
         self.installed, self.scanning = None, False
         self.toggle_status, self.restarting, self.wanted, self.optiscaler = {}, False, {}, ""
@@ -345,10 +371,18 @@ class Window(QMainWindow):
             for r in reports])
         for row, report in enumerate(reports):
             self.lib_model.item(row, 0).setData(report, Qt.ItemDataRole.UserRole)
-        for column, width in enumerate((230, 70, 170, 120, 170, 80, 90, 90, 140)):
-            self.lib_table.setColumnWidth(column, width)
+        self.widen(fit_columns(self.lib_table, last=True) - self.lib_table.width())
         self.lib_table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.lib_detail.setPlainText(f"{len(reports)} játék. Válassz egyet a részletekhez.")
+
+    def widen(self, extra):
+        """Annyival szélesebb ablak, hogy minden oszlop kiférjen (a képernyő határáig).
+        Munkamenetenként egyszer, hogy a kézzel kisebbre húzott ablakot ne nyújtsa újra."""
+        if extra <= 0 or self.widened or self.isMaximized() or self.isFullScreen():
+            return
+        self.widened = True
+        screen = self.screen().availableGeometry().width() if self.screen() else self.width() + extra
+        self.resize(min(self.width() + extra, screen), self.height())
 
     def show_installed(self, index, _previous=None):
         report = index.siblingAtColumn(0).data(Qt.ItemDataRole.UserRole)
@@ -371,6 +405,11 @@ class Window(QMainWindow):
         self.installed_bar.set_target(report.target, report.game.name, report.switches)
 
     def closeEvent(self, event):
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            settings().setValue("geometry", self.saveGeometry())
+        except OSError:
+            pass
         self.timer.stop()
         self.perf.stop()
         super().closeEvent(event)
@@ -582,8 +621,7 @@ class Window(QMainWindow):
         self.fill(self.model, ["Név", "Verzió", "Kategória", "Forrás", "Leírás", "Útvonal"],
                   [(m.name, m.version, m.category, m.origin, m.label or m.description, m.path)
                    for m in report.modules])
-        for column, width in enumerate((280, 120, 130, 80, 230)):
-            self.table.setColumnWidth(column, width)
+        fit_columns(self.table)
         self.table.sortByColumn(2, Qt.SortOrder.AscendingOrder)
         self.fill(self.env_model, ["Változó", "Érték"], report.env)
         self.tabs.widget(2).setColumnWidth(0, 300)
@@ -638,7 +676,7 @@ class Window(QMainWindow):
 
 
 def run_gui() -> int:
-    app = QApplication(sys.argv[:1])
+    app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("Game Inspector")
     # Waylanden a dokk/tálca ezzel a névvel találja meg a .desktop fájlt és annak ikonját.
     app.setDesktopFileName("game-inspector")
